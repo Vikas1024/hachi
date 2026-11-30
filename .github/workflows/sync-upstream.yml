@@ -17,11 +17,21 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+      - name: Verify sync token is configured
+        env:
+          SYNC_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
+        run: |
+          if [ -z "$SYNC_TOKEN" ]; then
+            echo "UPSTREAM_SYNC_TOKEN is not configured. Add a fine-grained PAT with Contents and Workflows read/write permissions."
+            exit 1
+          fi
+
       - name: Checkout fork main
         uses: actions/checkout@v4
         with:
           ref: main
           fetch-depth: 0
+          token: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
 
       - name: Configure Git
         run: |

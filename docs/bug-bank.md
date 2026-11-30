@@ -2296,6 +2296,41 @@ Keep **Avoid:** to a single imperative line: it is what gets injected at session
 - **Avoid:** a security scan must fail closed — every unchecked input becomes a scan error the gate can see — and an allowlist entry must name one exact occurrence (path + kind + value fingerprint), never a class of findings.
 - **Locked by:** `tests/test_secret_scanner_tree_hardening.py` (per-occurrence suppression, invalid-UTF-8 flagging, incomplete-scan CLI failure, broken-git raising, symlink policy, oversize cap) and the updated `tests/test_secret_scanner_tree.py` (malformed-entry rejection, stale-entry liveness check on the committed allowlist).
 
+### BB-102 — `gemini` quickstart crashed `load_effective_config` and setup left `device-permissions.og` absent
+
+- **Symptom:** Choosing `gemini` during setup wrote `kind = "gemini"` to `settings.toml`, which then crashed `load_effective_config()` with a Pydantic validation error because `ProviderKind` omitted `"gemini"`. Separately, finishing `hachi quickstart` persisted `permissions.tier` in `settings.toml` but never wrote `device-permissions.og`, so the user's first `hachi run` popped up a second redundant permissions wizard.
+- **Root cause:** `_PROVIDER_KINDS` in `core/onboarding.py` drifted from `ProviderKind` in `core/settings.py`, and `apply_setup()` updated `settings.toml` without syncing `device-permissions.og`.
+- **Avoid:** keep `ProviderKind` in `core/settings.py` in sync with `OnboardingService` providers, and always write `device-permissions.og` during `apply_setup()` whenever it is missing or the tier/paths changed.
+- **Locked by:** `tests/test_setup_engine.py::test_quick_setup_persists_and_reloads_gemini`, `tests/test_setup_engine.py::test_quick_setup_writes_device_permissions_og`.
+
+### BB-103 — Memory search returned deleted entries after an empty refresh (#176)
+
+- **Symptom:** Deleting the last `.og` file or its directory left previously indexed nodes searchable even after reopening the database.
+- **Root cause:** Both empty-scan paths returned before clearing `mem_nodes` and `mem_fts`.
+- **Avoid:** Commit an empty index when a scan finds no source files. Check both tables since the search join can hide orphaned FTS rows.
+- **Locked by:** `tests/test_p2_04_memory_index.py::test_refresh_clears_stale_memory`.
+
+### BB-104 — `assertion_eval` coerced booleans, non-finite numbers, and overflowing literals in comparisons
+
+- **Symptom:** `evaluate_assertion` treated `bool` values as numeric (`True == 1`, `True > 0`), allowed `NaN`/`inf` (including string `"nan"`/`"inf"` and `Decimal("NaN")`) to pass `!=` or ordering checks, misreported overflowing float literals like `1.0e400` as missing parameters, and raised an uncaught `OverflowError` on huge integers (`10**400`).
+- **Root cause:** `bool` subclasses `int` in Python, non-finite checks only ran on `float` during ordering comparisons (skipping `==`/`!=`, `Decimal`, and numeric strings), `_resolve()` treated `1.0e400` and `1e400` differently, and `_apply()` did not catch `OverflowError` on `float(...)`.
+- **Avoid:** in `core/assertion_eval.py`, reject non-finite numbers (`float`, `Decimal`, and numeric strings) and mismatched `bool` operands before evaluating any operator, resolve scientific/dotted numeric literals uniformly in `_resolve()`, and catch `OverflowError` alongside `(TypeError, ValueError)`.
+- **Locked by:** `tests/test_assertion_eval.py` (`test_boolean_comparison_with_numbers_is_unknown`, `test_nonfinite_values_and_literals_are_unknown`, `test_huge_integer_overflow_and_normal_float_literal`).
+
+### BB-105 — The setup TUI dropped keystrokes because raw mode was toggled per keypress
+
+- **Symptom:** arrow keys in `hachi quickstart` intermittently did nothing, and holding an arrow key (or mashing it) filled the scrollback with literal `^[[B`. Measured in a pty: N prompt `↓` presses produced N−1 moves plus one `^[[` leak; a single burst of three keys was swallowed whole. Deliberate one-at-a-time presses appeared to work, which is why it survived review.
+- **Root cause:** `_read_key()` called `tty.setraw(fd)` around *each individual keypress*, and `tty.setraw` defaults to `TCSAFLUSH` — every call **discards queued input**, so anything typed while the menu was redrawing was thrown away. In the cooked window between keys the tty also echoed those bytes back, producing the `^[[B` noise. Separately, reading exactly two bytes after ESC blocked forever on a bare Escape press.
+- **Avoid:** enter the terminal mode **once for the whole menu**, not per keypress, and use `TCSANOW`. `TCSAFLUSH` silently eats input; `TCSADRAIN` (the conventional choice) **blocks** until the output queue drains, which never happens against a pty or a terminal paused with Ctrl+S. Read the fd with `os.read` (not buffered `sys.stdin`) so a half-arrived escape sequence can be timed out instead of blocking — and consume whole CSI/SS3 sequences, not a fixed two bytes.
+- **Locked by:** `tests/test_cli_wizard.py::test_arrow_menu_changes_terminal_mode_once_for_the_whole_menu` (queues three keys before the read and asserts exactly one mode change), `tests/test_cli_wizard.py::test_read_key_returns_esc_for_a_lone_escape`, `tests/test_cli_wizard.py::test_read_key_decodes_single_keypresses`.
+
+### BB-106 — Permission guidance pointed at a file that does not exist
+
+- **Symptom:** every permission error told the user to edit `~/.hachi/device-permissions.og`, and the `hachi permissions` panel was titled with the same path. The gate actually reads `~/Library/Application Support/hachi/…` on macOS and `~/.config/hachi/…` on Linux, so the instruction sent people to a nonexistent file.
+- **Root cause:** `_PERMISSIONS_HINT` was a module constant built from a hard-coded `"~/.hachi"` string instead of the resolved `HachiPaths.permissions_file`, and the same literal was copy-pasted into `approvals.py`, `gateway/workspace.py` (×3) and the cockpit governance view.
+- **Avoid:** derive user-facing file paths from `get_hachi_paths()` — never hard-code a config directory in a message. Shorten with `~` for display, but resolve first.
+- **Locked by:** `tests/test_permissions_path.py::test_permissions_hint_names_the_file_the_gate_actually_reads` (asserts the hint expands to exactly the path the gate reads).
+
 <!--
 When you fix a bug: add BB-N here with a one-line **Avoid:**, link the locking test,
 and (if the constraint is subtle) drop a comment next to the code itself — the agent

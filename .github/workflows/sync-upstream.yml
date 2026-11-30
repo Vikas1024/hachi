@@ -43,9 +43,28 @@ jobs:
           git remote add upstream https://github.com/OpenGigantic/hachi.git
           git fetch upstream main
 
-      - name: Fast-forward fork main
+      - name: Merge upstream main
         run: |
-          git merge --ff-only upstream/main
+          set +e
+          git merge --no-ff --no-edit upstream/main
+          merge_status=$?
+          set -e
+
+          if [ "$merge_status" -ne 0 ]; then
+            conflicts="$(git diff --name-only --diff-filter=U)"
+
+            if [ "$conflicts" = ".github/workflows/sync-upstream.yml" ]; then
+              echo "Upstream removed this fork-specific sync workflow. Keeping the fork's workflow so scheduled synchronization remains enabled."
+              git checkout --ours -- .github/workflows/sync-upstream.yml
+              git add .github/workflows/sync-upstream.yml
+              git commit --no-edit
+            else
+              echo "Unexpected merge conflict(s):"
+              printf '%s\\n' "$conflicts"
+              git merge --abort
+              exit 1
+            fi
+          fi
 
       - name: Push to fork
         run: |

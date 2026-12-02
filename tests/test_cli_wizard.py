@@ -4,11 +4,9 @@ from __future__ import annotations
 
 import io
 import os
-import pty
 import sys
 import threading
 import time
-import tty
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -52,8 +50,24 @@ def _console() -> tuple[Console, StringIO]:
 #   * reading two bytes after ESC blocked forever, so a bare Escape hung the menu.
 
 
-def _read_key_from(payload: bytes) -> str:
-    """Feed `payload` into a pipe and decode one keypress from it."""
+def _read_key_from(payload: bytes, monkeypatch: pytest.MonkeyPatch) -> str:
+    """Decode a key using the active platform's real input-reading branch."""
+    if sys.platform == "win32":
+        import msvcrt
+
+        windows_keys = {
+            b"\x1b[A": ("\xe0", "H"),
+            b"\x1b[B": ("\xe0", "P"),
+            b"\r": ("\r",),
+            b"\n": ("\n",),
+            b"\x03": ("\x03",),
+            b"k": ("k",),
+            b"\x1b": ("\x1b",),
+        }
+        keys = iter(windows_keys[payload])
+        monkeypatch.setattr(msvcrt, "getwch", lambda: next(keys))
+        return wizard._read_key(0)
+
     read_fd, write_fd = os.pipe()
     try:
         os.write(write_fd, payload)
@@ -62,11 +76,10 @@ def _read_key_from(payload: bytes) -> str:
         os.close(read_fd)
         os.close(write_fd)
 
-
-def test_read_key_returns_esc_for_a_lone_escape() -> None:
+def test_read_key_returns_esc_for_a_lone_escape(monkeypatch: pytest.MonkeyPatch) -> None:
     """ESC must not block waiting for two bytes that never arrive."""
     started = time.monotonic()
-    key = _read_key_from(b"\x1b")
+    key = _read_key_from(b"\x1b", monkeypatch)
     elapsed = time.monotonic() - started
     assert key == "esc"
     assert elapsed < 1.0, f"a bare Escape took {elapsed:.2f}s — it blocked instead of timing out"
@@ -83,10 +96,13 @@ def test_read_key_returns_esc_for_a_lone_escape() -> None:
         (b"k", "k"),
     ],
 )
-def test_read_key_decodes_single_keypresses(payload: bytes, expected: str) -> None:
-    assert _read_key_from(payload) == expected
+def test_read_key_decodes_single_keypresses(
+    payload: bytes, expected: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert _read_key_from(payload, monkeypatch) == expected
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="PTY terminal-mode behavior is POSIX-specific")
 def test_arrow_menu_changes_terminal_mode_once_for_the_whole_menu(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -96,6 +112,8 @@ def test_arrow_menu_changes_terminal_mode_once_for_the_whole_menu(
     typed during a redraw were therefore dropped, and a held arrow key lost
     presses. Every key here is queued *before* the menu reads anything.
     """
+    import pty
+    import tty
     master, slave = pty.openpty()
     mode_changes = {"count": 0}
 
@@ -146,6 +164,33 @@ def test_arrow_menu_changes_terminal_mode_once_for_the_whole_menu(
         f"terminal mode changed {mode_changes['count']} times for 3 keys; "
         "it must be entered once per menu, not once per keypress"
     )
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows console input is Windows-specific")
+def test_windows_arrow_menu_reads_console_keys_and_selects_option(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The Windows menu path must decode extended console arrow keys."""
+    import msvcrt
+
+    keys = iter(["\xe0", "P", "\xe0", "P", "\r"])
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(msvcrt, "getwch", lambda: next(keys))
+    monkeypatch.setattr(wizard, "_stdin_fd", lambda: 0)
+    monkeypatch.setattr(sys, "stdout", io.StringIO())
+
+    options = [
+        SelectOption("a", "Alpha"),
+        SelectOption("b", "Beta"),
+        SelectOption("c", "Gamma"),
+    ]
+    picked = select_option(
+        Console(file=io.StringIO()),
+        "Pick one",
+        options,
+        interactive_arrows=True,
+    )
+    assert picked == "c"
 
 
 # ── custom / self-hosted provider ───────────────────────────────────────────
@@ -300,18 +345,21 @@ def test_arrow_menu_collapses_itself_when_cancelled(
     full provider menu above the shell prompt — it looked like setup was still
     running.
     """
-    # A pipe, not a pty: in canonical mode the line discipline swallows ^C as
-    # VINTR for a terminal with no foreground process group, so the byte never
-    # reaches the reader and the test hangs. The collapse logic under test does
-    # not depend on terminal mode.
-    read_fd, write_fd = os.pipe()
-    monkeypatch.setattr(wizard, "_stdin_fd", lambda: read_fd)
     out = io.StringIO()
     monkeypatch.setattr(sys, "stdout", out)
     console_out = io.StringIO()  # console.print has its own stream
 
     options = [SelectOption("a", "Alpha"), SelectOption("b", "Beta"), SelectOption("c", "Gamma")]
-    os.write(write_fd, b"\x03")  # Ctrl+C
+    if sys.platform == "win32":
+        import msvcrt
+
+        monkeypatch.setattr(msvcrt, "getwch", lambda: "\x03")
+        monkeypatch.setattr(wizard, "_stdin_fd", lambda: 0)
+    else:
+        # A pipe avoids terminal line-discipline handling of Ctrl+C.
+        read_fd, write_fd = os.pipe()
+        monkeypatch.setattr(wizard, "_stdin_fd", lambda: read_fd)
+        os.write(write_fd, b"\x03")
     try:
         with pytest.raises(KeyboardInterrupt):
             select_option(
@@ -321,8 +369,9 @@ def test_arrow_menu_collapses_itself_when_cancelled(
                 interactive_arrows=True,
             )
     finally:
-        os.close(read_fd)
-        os.close(write_fd)
+        if sys.platform != "win32":
+            os.close(read_fd)
+            os.close(write_fd)
 
     written = out.getvalue()
     assert "\033[3A\033[J" in written, (
@@ -679,3 +728,77 @@ def test_cli_doctor_fix_triggers_wizard_when_setup_needed(
     assert res.exit_code == 0, res.output
     assert "Action needed" in res.output
     assert called["wizard"] == 1
+
+
+# ── BB-121 / issue #196: retry must re-prompt for a replacement key ─────────
+
+
+def test_retry_after_auth_failure_clears_the_key_and_prompts_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Choosing "Retry connection / re-enter key" must ask for a new key.
+
+    Before BB-121 the retry branch popped only ``os.environ``. The rejected key
+    was still in the secret store, ``validate_provider`` found it there, reported
+    "API key found (keyring)", and the wizard silently re-probed the same bad
+    key — the user could never recover inside quickstart (issue #196).
+    """
+    paths = _paths(tmp_path)
+    console, out = _console()
+
+    stored: dict[str, str] = {}
+    fake_store = SimpleNamespace(
+        set=lambda k, v: stored.__setitem__(k, v),
+        get=lambda k: stored.get(k),
+        delete=lambda k: stored.pop(k, None),
+    )
+    monkeypatch.setattr(
+        "hachi.core.secret_store.create_default_secret_store",
+        lambda *_a, **_kw: fake_store,
+    )
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+    #  1. custom base URL      -> Enter (OpenAI default)
+    #  2. paste a BAD key
+    #  3. recovery menu        -> "1" = retry / re-enter key
+    #  4. paste a GOOD key     <- the prompt the bug suppressed
+    #  5. allowed folders      -> Enter (guided tier asks)
+    #  6. per-session cap      -> Enter (unlimited)
+    answers = iter(["", "sk-bad", "1", "sk-good", "", ""])
+    asked: list[str] = []
+
+    def _ask(prompt: str = "", *_a: object, **_kw: object) -> str:
+        asked.append(str(prompt))
+        return next(answers)
+
+    monkeypatch.setattr("hachi.cli.wizard.Prompt.ask", _ask)
+
+    probes: list[str | None] = []
+
+    def _probe(**kwargs: object) -> ProviderProbeResult:
+        probes.append(kwargs.get("api_key"))  # type: ignore[arg-type]
+        if len(probes) == 1:
+            return ProviderProbeResult(
+                ok=False, status_code=401, message="API key rejected (HTTP 401)."
+            )
+        return ProviderProbeResult(
+            ok=True, status_code=200, latency_ms=120, message="Connected (120ms)."
+        )
+
+    result = run_guided_setup(
+        console=console,
+        paths=paths,
+        provider="openai-compatible",
+        tier="guided",
+        probe_fn=_probe,
+        interactive_arrows=False,
+    )
+
+    key_prompts = [p for p in asked if "Paste" in p]
+    assert len(key_prompts) == 2, f"retry did not re-prompt for a key: {asked!r}"
+    assert probes == ["sk-bad", "sk-good"]
+    assert stored.get("OPENAI_API_KEY") == "sk-good"
+    assert result.verified is True
+    assert "Cleared the rejected" in out.getvalue()
+
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)

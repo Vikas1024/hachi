@@ -1,6 +1,6 @@
 // ============================================================
-// Hachi Web App — Operator observability domain loader
-// NO dedicated route — just hydrates the store. Existing components
+// Hachi Web App: Operator observability domain loader
+// NO dedicated route; it only hydrates the store. Existing components
 // (ActivityLens in work.tsx, pack panel) auto-render.
 //
 // Endpoints:
@@ -12,6 +12,7 @@ import { apiGet, USE_MOCKS } from "../client";
 import { registerLoader } from "../live";
 import { useStore } from "../../store/store";
 import type { PackMember, ActivityEvent, ToolCall } from "../types";
+import { EMPTY_VALUE } from '../../ui/format';
 
 // ---- Gateway shapes ----
 
@@ -47,9 +48,9 @@ function adaptSubAgentReport(raw: GatewaySubAgentReport): PackMember {
 
   return {
     role: raw.role ?? "agent",
-    task: raw.summary ?? "—",
+    task: raw.summary ?? EMPTY_VALUE,
     status: statusMap[raw.status] ?? "pending",
-    outcome: raw.summary ?? raw.status ?? "—",
+    outcome: raw.summary ?? raw.status ?? EMPTY_VALUE,
     tokens: 0, // no token field in the gateway report
   };
 }
@@ -62,7 +63,7 @@ function formatTimestamp(ts: string): string {
       second: "2-digit",
     });
   } catch {
-    return ts ?? "—";
+    return ts ?? EMPTY_VALUE;
   }
 }
 
@@ -129,9 +130,9 @@ function adaptToolCalls(events: GatewayRuntimeEvent[]): ToolCall[] {
     const out =
       (compPayload.result_preview as string | undefined) ??
       (compPayload.detail as string | undefined) ??
-      "—";
+      EMPTY_VALUE;
 
-    let dur = "—";
+    let dur = EMPTY_VALUE;
     if (comp?.timestamp && s.tsMs) {
       const compMs = new Date(comp.timestamp).getTime();
       const diffMs = compMs - s.tsMs;
@@ -178,7 +179,7 @@ export async function loadOperator(): Promise<void> {
       useStore.getState().hydrate({ packRoster: [], events: [], toolCalls: [] });
     }
     // Reconnecting flag is now managed centrally by client.ts via the
-    // registered callback — no per-domain setReconnecting calls needed.
+    // registered callback, so no per-domain setReconnecting calls needed.
   }
 }
 

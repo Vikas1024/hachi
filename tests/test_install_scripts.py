@@ -1,6 +1,6 @@
 """Structural guards for the installer scripts and the root launcher shims.
 
-These are not behaviour tests — a real end-to-end install needs the repository to
+These are not behavior tests: a real end-to-end install needs the repository to
 be reachable and public. They lock the specific properties whose absence caused
 real, reproduced defects (see docs/bug-bank.md BB-93) so they cannot silently
 regress:
@@ -28,6 +28,25 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 INSTALL_SH = REPO_ROOT / "install.sh"
 INSTALL_PS1 = REPO_ROOT / "install.ps1"
 SHIM = REPO_ROOT / "hachi"
+
+
+def _working_bash() -> str | None:
+    """Return a bash that can run a command, or None.
+
+    On Windows, `bash` on PATH can be the WSL launcher with no Linux distro
+    installed: it exists but fails every command, so finding it isn't enough.
+    """
+    bash = shutil.which("bash")
+    if bash is None:
+        return None
+    try:
+        ok = subprocess.run([bash, "-c", "exit 0"], capture_output=True, timeout=20).returncode
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return bash if ok == 0 else None
+
+
+BASH = _working_bash()
 
 
 # ── install.sh ───────────────────────────────────────────────────────────────
@@ -92,17 +111,15 @@ def test_shell_installer_supports_pypi_and_source_fallback_and_no_setup() -> Non
 
 
 def test_shell_installer_has_valid_bash_syntax() -> None:
-    import shutil
     import subprocess
 
-    bash = shutil.which("bash")
-    if bash is None:
-        pytest.skip("bash not available on this platform")
-    res = subprocess.run([bash, "-n", str(INSTALL_SH)], capture_output=True, text=True, check=False)
+    if BASH is None:
+        pytest.skip("no working bash on this machine")
+    res = subprocess.run([BASH, "-n", str(INSTALL_SH)], capture_output=True, text=True, check=False)
     assert res.returncode == 0, f"install.sh syntax error: {res.stderr}"
 
 
-# ── install.sh behaviour: PATH wiring ───────────────────────────────────────
+# ── install.sh behavior: PATH wiring ───────────────────────────────────────
 
 _UV_STUB = """#!/usr/bin/env bash
 # Minimal stand-in for `uv`: enough for install.sh's PyPI path to succeed and
@@ -120,7 +137,11 @@ exit 0
 """
 
 
-@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
+@pytest.mark.skipif(BASH is None, reason="no working bash on this machine")
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="builds a POSIX PATH (/usr/bin:/bin) that has no git under Git Bash on Windows",
+)
 def test_shell_installer_does_not_mistake_its_own_path_export_for_user_config(
     tmp_path: Path,
 ) -> None:
@@ -128,7 +149,7 @@ def test_shell_installer_does_not_mistake_its_own_path_export_for_user_config(
 
     ``install_from_pypi`` prepends ``$BIN_DIR`` to ``PATH`` for the rest of the
     script. Step 4 then tested that same ``$PATH``, concluded "already on PATH",
-    and skipped the shell-profile write — so on a fresh machine `hachi` was
+    and skipped the shell-profile write, so on a fresh machine `hachi` was
     reported as configured while every *new* terminal still lacked it.
     """
     stub_dir = tmp_path / "stub"
@@ -146,7 +167,7 @@ def test_shell_installer_does_not_mistake_its_own_path_export_for_user_config(
         "TERM": "dumb",
     }
     result = subprocess.run(
-        ["bash", str(INSTALL_SH)],
+        [BASH, str(INSTALL_SH)],
         env=env,
         stdin=subprocess.DEVNULL,  # no TTY: step 4 must report, not prompt
         capture_output=True,
@@ -267,8 +288,8 @@ def test_powershell_installer_installs_global_shim_and_supports_pypi() -> None:
 def test_posix_launcher_actually_runs() -> None:
     """Execute the shim, rather than merely re-asserting the mode bit.
 
-    The previous version of this test only checked os.access(..., X_OK) — the
-    same thing the preceding test asserts — and so never executed anything.
+    Checking only os.access(..., X_OK) would repeat what the preceding test
+    asserts and never execute anything.
 
     Windows is excluded deliberately: `hachi` is a bash script, and the filesystem
     has no POSIX execute bit. The Windows launcher is `hachi.bat`, covered

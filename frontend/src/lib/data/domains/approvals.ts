@@ -1,5 +1,5 @@
 // ============================================================
-// Hachi Web App — approvals + permission audit domain
+// Hachi Web App: approvals + permission audit domain
 // Wires: GET /approvals, POST /approvals/{request_id}, GET /permissions/audit
 // ============================================================
 
@@ -8,6 +8,7 @@ import { registerLoader } from "../live";
 import { invalidate } from "../cache";
 import { useStore } from "../../store/store";
 import type { Approval, AuditEntry } from "../types";
+import { EMPTY_VALUE } from '../../ui/format';
 
 // ============================================================
 // 1. Raw gateway shapes (mirror Python dicts exactly)
@@ -105,7 +106,7 @@ function adaptApproval(raw: GatewayPendingApproval): Approval {
   const target = raw.target ?? "";
 
   // The gateway's PermissionRequest model (src/hachi/core/permissions.py) has no
-  // expiry/timeout/ttl/expires_at field — the 180 s server-side timeout is enforced
+  // expiry/timeout/ttl/expires_at field. The 180 s server-side timeout is enforced
   // via threading.Event.wait() and never communicated to the client. We cannot
   // fabricate a meaningful countdown. expiresAt=0 / totalMs=0 signals "no expiry
   // sent", which the ApprovalCard uses to hide the countdown bar entirely rather
@@ -121,7 +122,7 @@ function adaptApproval(raw: GatewayPendingApproval): Approval {
     touches: target ? [target] : [],
     risk: deriveRisk(operation, tool),
     scope: operation,
-    expiresAt: 0,   // no server-sent expiry — countdown bar hidden (see comment above)
+    expiresAt: 0,   // no server-sent expiry, so the countdown bar is hidden (see comment above)
     totalMs: 0,
   };
 }
@@ -129,7 +130,7 @@ function adaptApproval(raw: GatewayPendingApproval): Approval {
 function adaptAuditEntry(raw: GatewayPermissionAudit): AuditEntry {
   const rawDecision = raw.decision ?? "automatic";
 
-  // Normalise decision to one of the UI union members where possible
+  // Normalize decision to one of the UI union members where possible
   let decision: AuditEntry["decision"];
   if (rawDecision === "approve" || rawDecision === "allowed") {
     decision = "allowed";
@@ -144,9 +145,9 @@ function adaptAuditEntry(raw: GatewayPermissionAudit): AuditEntry {
   }
 
   return {
-    // Gateway's PermissionAuditSnapshot carries no timestamp field — render "—"
-    // rather than fabricate the fetch time as if it were the decision time.
-    ts: "—",
+    // Gateway's PermissionAuditSnapshot carries no timestamp field, so render a
+    // dash placeholder rather than pass off the fetch time as the decision time.
+    ts: EMPTY_VALUE,
     op: raw.operation ?? raw.tool ?? "unknown",
     target: raw.target ?? "",
     policy: raw.reason ?? raw.operation ?? "",
@@ -183,7 +184,7 @@ export async function loadApprovals(): Promise<void> {
       useStore.getState().hydrate({ approvals: [], auditLog: [] });
     }
     // Reconnecting flag is now managed centrally by client.ts via the
-    // registered callback — no per-domain setReconnecting calls needed here.
+    // registered callback, so no per-domain setReconnecting calls needed here.
   } finally {
     useStore.getState().setLoaded("approvals");
   }
@@ -216,7 +217,7 @@ async function postDecision(
         // Network errors are surfaced centrally via client.ts reconnect callback.
       }
     }
-    // If requestId is unknown (e.g. fixture item), skip the POST — the
+    // If requestId is unknown (e.g. fixture item), skip the POST. The
     // store action has already updated the UI optimistically.
   }
   // Mark the approvals domain stale so a revisit to /approvals refetches
@@ -325,6 +326,6 @@ export async function denyFirstMatching(requestText?: string): Promise<void> {
 //    chat.ts calls loadApprovals() on the SSE `permission.requested` and
 //    `permission.decided` events so the Leash screen mirrors the authoritative
 //    /approvals registry (real request_ids → cards remain approvable). No
-//    synthetic-id entries are created — the registry is the single source of
-//    truth, which keeps the approve/deny POST (/approvals/{request_id}) working.
+//    synthetic-id entries are created. The /approvals registry is authoritative,
+//    which keeps the approve/deny POST (/approvals/{request_id}) working.
 // ============================================================

@@ -1,4 +1,4 @@
-"""Regression test for H1 (docs/audit/2026-07-03 PRODUCTION_READINESS.md §4):
+"""Regression test for unlocked access to the session history:
 
 ``_history`` was mutated/read without consistently holding ``_history_lock``.
 ``_sliding_window_compact`` took the lock around its ``self._history = ...``
@@ -122,8 +122,8 @@ def test_concurrent_apply_pending_compaction_and_sliding_window_compact_dont_clo
     compact_worker.start()
 
     # Give the compaction thread a brief window to reach (and block on)
-    # _history_lock before we release the paused apply_pending_compaction --
-    # this maximizes the chance both critical sections are genuinely
+    # _history_lock before we release the paused apply_pending_compaction.
+    # This maximizes the chance both critical sections are
     # contending for the lock at the same time.
     compact_worker.join(timeout=0.2)
 

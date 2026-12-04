@@ -1,8 +1,8 @@
 /**
  * App-wide formatting utilities.
  *
- * Single source of truth for money, tokens, dates, and relative time.
- * T20 migrates all call sites to these functions.
+ * The shared formatters for money, tokens, dates, and relative time.
+ * Call sites should use these functions instead of formatting inline.
  */
 
 const USD_FMT = new Intl.NumberFormat('en-US', {
@@ -57,3 +57,10 @@ export function fmtRelative(ts: number): string {
   if (hours < 24) return `${hours}h ago`
   return fmtDate(ts)
 }
+
+/**
+ * The marker for an empty or unknown value in tables and fields. It is the one em dash
+ * the style guide allows in source text (docs/style-guide.md), so use this constant
+ * instead of writing the character.
+ */
+export const EMPTY_VALUE = '\u2014' // prose: ignore[em-dash]

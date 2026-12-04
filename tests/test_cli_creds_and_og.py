@@ -1,4 +1,4 @@
-"""Tests for Task 6c credential commands, Task 6d TOKOBOROS shim, and Task 8c og commands.
+"""Tests for the credential commands, the og commands, and the removed TOKOBOROS_ env vars.
 
 Uses Typer's CliRunner; monkeypatches env/vault; uses a tmp skills dir for og tests.
 """
@@ -7,16 +7,13 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 from typer.testing import CliRunner
 
 from hachi.cli.main import (
-    _TOKOBOROS_RENAMES,
     KNOWN_CREDENTIAL_KEYS,
-    _apply_tokoboros_shim,
     app,
 )
 
@@ -50,7 +47,7 @@ def _patch_vault(vault: MagicMock):
 
 
 # ---------------------------------------------------------------------------
-# Task 6c — hachi set
+# hachi set
 # ---------------------------------------------------------------------------
 
 
@@ -112,7 +109,7 @@ class TestCredSet:
 
 
 # ---------------------------------------------------------------------------
-# Task 6c — hachi get
+# hachi get
 # ---------------------------------------------------------------------------
 
 
@@ -152,7 +149,7 @@ class TestCredGet:
 
 
 # ---------------------------------------------------------------------------
-# Task 6c — hachi list-keys
+# hachi list-keys
 # ---------------------------------------------------------------------------
 
 
@@ -167,9 +164,7 @@ class TestCredListKeys:
             assert key in result.output
 
     def test_list_keys_vault_status(self) -> None:
-        vault = _make_vault(
-            metadata=[{"name": "ANTHROPIC_API_KEY", "backend": "keyring"}]
-        )
+        vault = _make_vault(metadata=[{"name": "ANTHROPIC_API_KEY", "backend": "keyring"}])
         with _patch_vault(vault):
             result = runner.invoke(app, ["list-keys"])
         assert result.exit_code == 0
@@ -196,9 +191,7 @@ class TestCredListKeys:
 
     def test_list_keys_extra_vault_keys_appended(self) -> None:
         """Keys in vault but not in KNOWN_CREDENTIAL_KEYS must still appear."""
-        vault = _make_vault(
-            metadata=[{"name": "MY_CUSTOM_VENDOR_KEY", "backend": "keyring"}]
-        )
+        vault = _make_vault(metadata=[{"name": "MY_CUSTOM_VENDOR_KEY", "backend": "keyring"}])
         with _patch_vault(vault):
             result = runner.invoke(app, ["list-keys"])
         assert result.exit_code == 0
@@ -206,7 +199,7 @@ class TestCredListKeys:
 
 
 # ---------------------------------------------------------------------------
-# Task 6c — hachi unset
+# hachi unset
 # ---------------------------------------------------------------------------
 
 
@@ -232,7 +225,7 @@ class TestCredUnset:
 
 
 # ---------------------------------------------------------------------------
-# Task 6c — keys sub-app aliases
+# keys sub-app aliases
 # ---------------------------------------------------------------------------
 
 
@@ -267,68 +260,27 @@ class TestKeysSubApp:
 
 
 # ---------------------------------------------------------------------------
-# Task 6d — TOKOBOROS_ → HACHI_ back-compat shim
+# The old TOKOBOROS_ environment variables are no longer read
 # ---------------------------------------------------------------------------
 
 
-class TestTokoborosShim:
-    def test_shim_copies_old_to_new(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """TOKOBOROS_* set and HACHI_* absent → HACHI_* is populated."""
-        monkeypatch.setenv("TOKOBOROS_STT_API_KEY", "stt-value")
-        monkeypatch.delenv("HACHI_STT_API_KEY", raising=False)
+def test_old_tokoboros_env_vars_are_ignored() -> None:
+    """Importing the CLI must not copy a TOKOBOROS_* variable to its HACHI_* name."""
+    import subprocess
+    import sys
 
-        _apply_tokoboros_shim()
-
-        assert os.environ.get("HACHI_STT_API_KEY") == "stt-value"
-
-    def test_shim_does_not_overwrite_existing_hachi_key(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """When HACHI_* is already set, the shim must NOT overwrite it."""
-        monkeypatch.setenv("TOKOBOROS_TTS_API_KEY", "old-tts")
-        monkeypatch.setenv("HACHI_TTS_API_KEY", "existing-tts")
-
-        _apply_tokoboros_shim()
-
-        assert os.environ.get("HACHI_TTS_API_KEY") == "existing-tts"
-
-    def test_shim_emits_warning(self, monkeypatch: pytest.MonkeyPatch, caplog: Any) -> None:
-        """Migrating a key must log a deprecation warning."""
-        import logging
-
-        monkeypatch.setenv("TOKOBOROS_SMTP_USER", "user@example.com")
-        monkeypatch.delenv("HACHI_SMTP_USER", raising=False)
-
-        with caplog.at_level(logging.WARNING, logger="hachi.cli.main"):
-            _apply_tokoboros_shim()
-
-        assert any("TOKOBOROS_SMTP_USER" in msg for msg in caplog.messages)
-
-    def test_shim_no_op_when_old_absent(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """When the TOKOBOROS_* var is absent, the HACHI_* var must not be created."""
-        monkeypatch.delenv("TOKOBOROS_SMTP_HOST", raising=False)
-        monkeypatch.delenv("HACHI_SMTP_HOST", raising=False)
-
-        _apply_tokoboros_shim()
-
-        assert "HACHI_SMTP_HOST" not in os.environ
-
-    def test_shim_covers_all_renames(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Every key in _TOKOBOROS_RENAMES must be handled by the shim."""
-        for old, new in _TOKOBOROS_RENAMES.items():
-            monkeypatch.setenv(old, f"value-for-{old}")
-            monkeypatch.delenv(new, raising=False)
-
-        _apply_tokoboros_shim()
-
-        for old, new in _TOKOBOROS_RENAMES.items():
-            assert os.environ.get(new) == f"value-for-{old}", (
-                f"Shim did not copy {old!r} → {new!r}"
-            )
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("HACHI_SMTP", "TOKOBOROS_"))}
+    env["TOKOBOROS_SMTP_USER"] = "user@example.com"
+    env["HACHI_DISABLE_DOTENV_AUTOLOAD"] = "1"
+    code = "import os, hachi.cli.main; print(os.environ.get('HACHI_SMTP_USER', 'unset'))"
+    out = subprocess.run(
+        [sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True
+    ).stdout.strip().splitlines()[-1]
+    assert out == "unset"
 
 
 # ---------------------------------------------------------------------------
-# Task 8c — og history + rollback round-trip
+# og history + rollback round-trip
 # ---------------------------------------------------------------------------
 
 

@@ -1,0 +1,39 @@
+# Checks that run when you commit. Install them once with `uv run pre-commit install`.
+# CI and scripts/preflight.py run the same checks, so skipping them here doesn't skip them.
+# To add a check, add a hook below and the same command to preflight and CI.
+
+default_install_hook_types: [pre-commit, commit-msg]
+default_stages: [pre-commit]
+
+repos:
+  - repo: local
+    hooks:
+      # Writing style for staged files (docs/style-guide.md).
+      - id: prose
+        name: writing style
+        entry: python scripts/check_prose.py
+        language: python
+        types: [text]
+
+      # Commit messages: Conventional Commits plus the writing rules.
+      - id: prose-commit-msg
+        name: commit message
+        entry: python scripts/check_prose.py --commit-msg
+        language: python
+        stages: [commit-msg]
+
+      # Docstring layout (Google style) for staged files under src/.
+      - id: docstrings
+        name: docstring layout
+        entry: uv run python scripts/check_docstrings.py
+        language: system
+        types: [python]
+        files: ^src/
+
+      # Same scope as the ruff step in CI.
+      - id: ruff
+        name: ruff check
+        entry: uv run ruff check --force-exclude
+        language: system
+        types_or: [python, pyi]
+        files: ^(src|tests|qa)/

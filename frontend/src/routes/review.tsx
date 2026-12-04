@@ -1,5 +1,5 @@
 // ============================================================
-// Review screen — /review   (eval loop)
+// Review screen: /review   (eval loop)
 // Lists agent interaction turns; lets the user rate each thumbs-up/down
 // with optional notes, wired to:
 //   GET  /interactions
@@ -15,8 +15,7 @@ import type { AgentInteraction } from '../lib/data/types';
 import { loadInteractions, rateInteraction } from '../lib/data/domains/interactions';
 import { extractInjectedAttachments } from '../lib/data/domains/chat';
 import { PendingCard } from '../components/ui/PendingCard';
-import { fmtUSD, fmtTokens } from '../lib/ui/format';
-
+import { fmtUSD, fmtTokens, EMPTY_VALUE } from '../lib/ui/format';
 // ---- sub-component: a single interaction card ----
 
 function InteractionCard({ ix }: { ix: AgentInteraction }) {
@@ -60,13 +59,13 @@ function InteractionCard({ ix }: { ix: AgentInteraction }) {
         {ix.tokenCost != null && (
           <>
             <span style={{ opacity: 0.4 }}>·</span>
-            <span style={{ fontVariantNumeric: 'tabular-nums' }}>{ix.tokenCost != null ? fmtUSD(ix.tokenCost) : '—'}</span>
+            <span style={{ fontVariantNumeric: 'tabular-nums' }}>{ix.tokenCost != null ? fmtUSD(ix.tokenCost) : EMPTY_VALUE}</span>
           </>
         )}
         {ix.tokens != null && (
           <>
             <span style={{ opacity: 0.4 }}>·</span>
-            <span style={{ fontVariantNumeric: 'tabular-nums' }}>{ix.tokens != null ? fmtTokens(ix.tokens) : '—'} tok</span>
+            <span style={{ fontVariantNumeric: 'tabular-nums' }}>{ix.tokens != null ? fmtTokens(ix.tokens) : EMPTY_VALUE} tok</span>
           </>
         )}
         <div style={{ flex: 1 }} />
@@ -388,7 +387,7 @@ function Review() {
               <div style={{ marginBottom: 8 }}>
                 <Icon name="eye" size={28} />
               </div>
-              No interactions to review yet — start a conversation with Hachi.
+              No interactions to review yet. Start a conversation with Hachi.
             </div>
           ) : (
             interactions.map((ix) => (

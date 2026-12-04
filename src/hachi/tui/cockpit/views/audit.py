@@ -1,4 +1,4 @@
-"""AuditView — permission audit log table (Hachi Cockpit Wave-3).
+"""AuditView: permission audit log table for the Hachi Cockpit.
 
 Columns: seq · time · event · owner · detail. Rows with a ``permission.requested``
 operation are highlighted in BRAND red. The right inspector shows the full event
@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, ClassVar
 from textual.app import ComposeResult
 
 from hachi.client.models import AuditEntry
+from hachi.core.display import EMPTY_VALUE
 from hachi.tui.cockpit.base import CockpitView
 from hachi.tui.cockpit.views.table import (
     CockpitTable,
@@ -42,14 +43,15 @@ def _audit_inspector(
     """Build inspector fields for a single AuditEntry."""
     dec_color = _DECISION_COLOR.get(entry.decision, MUTED)
     fields: list[InspectorField] = [
+        # The em dash marks an empty value in the inspector.
         InspectorField(line=True, value=entry.op, color=FOREGROUND),
         InspectorField(divider=True),
         InspectorField(row=True, label="seq", value=f"#{seq}", color=_DIM),
         InspectorField(row=True, label="time", value=entry.ts, color=MUTED),
         InspectorField(row=True, label="op", value=entry.op, color=FOREGROUND),
-        InspectorField(row=True, label="target", value=entry.target or "—", color=MUTED),
+        InspectorField(row=True, label="target", value=entry.target or EMPTY_VALUE, color=MUTED),
         InspectorField(divider=True),
-        InspectorField(row=True, label="policy", value=entry.policy or "—", color=MUTED),
+        InspectorField(row=True, label="policy", value=entry.policy or EMPTY_VALUE, color=MUTED),
         InspectorField(row=True, label="decision", value=entry.decision, color=dec_color),
     ]
     actions: list[InspectorAction] = [
@@ -92,7 +94,7 @@ class AuditView(CockpitView):  # type: ignore[misc]
         self._rebuild()
 
     def _row_accent(self, entry: AuditEntry) -> str:
-        """Return the row accent colour: BRAND for permission.requested, else DIM."""
+        """Return the row accent color: BRAND for permission.requested, else DIM."""
         if "permission" in entry.op.lower() or "requested" in entry.op.lower():
             return str(BRAND)
         return _DIM
@@ -105,7 +107,7 @@ class AuditView(CockpitView):  # type: ignore[misc]
             seq = total - i  # descending sequence number
             accent = self._row_accent(entry)
             dec_color = _DECISION_COLOR.get(entry.decision, MUTED)
-            # Cell colour: BRAND on permission.requested rows for visual emphasis.
+            # Cell color: BRAND on permission.requested rows for visual emphasis.
             op_color = BRAND if accent == BRAND else FOREGROUND
             rows.append(
                 TableRow(
@@ -113,7 +115,7 @@ class AuditView(CockpitView):  # type: ignore[misc]
                         TableCell(f"#{seq}", color=_DIM, align="right"),
                         TableCell(entry.ts, color=MUTED),
                         TableCell(entry.op, color=op_color),
-                        TableCell(entry.policy or "—", color=MUTED),
+                        TableCell(entry.policy or EMPTY_VALUE, color=MUTED),
                         TableCell(entry.decision, color=dec_color),
                     ],
                     accent_color=accent,

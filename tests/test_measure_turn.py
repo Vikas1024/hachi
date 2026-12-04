@@ -1,5 +1,5 @@
 """
-Phase 0 — offline measurement harness tests.
+Tests for the offline measurement harness.
 
 Asserts that ``count_prompt_tokens`` is:
   1. Deterministic (same result on repeated calls with the same registry).
@@ -22,7 +22,7 @@ from typing import Any
 import pytest
 
 _REPO_ROOT = Path(__file__).parent.parent
-_BASELINE_FILE = _REPO_ROOT / "docs" / "audit" / "2026-06-28" / "COST_BASELINE.json"
+_BASELINE_FILE = _REPO_ROOT / "benchmarks" / "COST_BASELINE.json"
 
 # The live "after" baseline captured on 2026-06-28: 5 037 input tokens for a trivial
 # turn (brain.og + 19 core tool schemas + 10-token user message).
@@ -33,7 +33,7 @@ _TOLERANCE = 0.20
 
 @pytest.fixture(scope="module")
 def registry():
-    """Pre-built core registry — built once per module to speed up the suite."""
+    """Pre-built core registry, built once per module to speed up the suite."""
     from scripts.measure_turn import build_core_registry
 
     return build_core_registry()
@@ -41,7 +41,7 @@ def registry():
 
 @pytest.fixture(scope="module")
 def brain_content() -> str:
-    """brain.og text (empty string when the file is absent — unit tests still pass)."""
+    """brain.og text (empty string when the file is absent, so unit tests still pass)."""
     from hachi.core.paths import get_hachi_paths
 
     p = get_hachi_paths().brain_file

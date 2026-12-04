@@ -1,8 +1,8 @@
-"""AgentsView — sub-agent roster table (Hachi Cockpit Wave-3).
+"""AgentsView: sub-agent roster table for the Hachi Cockpit.
 
 Displays running and completed sub-agents with status/role/task/iter/time/tok
 columns. The right-hand inspector shows a per-agent trace (task summary, tool
-lines, model/cost/status). Row accent colour is driven by ``status_color``.
+lines, model/cost/status). Row accent color is driven by ``status_color``.
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, ClassVar
 from textual.app import ComposeResult
 
 from hachi.client.models import AgentRow
+from hachi.core.display import EMPTY_VALUE
 from hachi.tui.cockpit.base import CockpitView
 from hachi.tui.cockpit.views.table import (
     CockpitTable,
@@ -26,23 +27,24 @@ from hachi.tui.theme import FOREGROUND, MUTED, NAVY, status_color, status_word
 if TYPE_CHECKING:
     from hachi.tui.cockpit.data import CockpitData
 
-# Dim colour reused from the table widget internals.
+# Dim color reused from the table widget internals.
 _DIM = "#6E6A74"
 
 
 def _agent_inspector(agent: AgentRow) -> tuple[list[InspectorField], list[InspectorAction], str]:
     """Build inspector fields + actions for a single AgentRow."""
     color = status_color(agent.status)
+    # The em dash marks an empty value in the inspector.
     fields: list[InspectorField] = [
         InspectorField(line=True, value=agent.role, color=FOREGROUND),
         InspectorField(divider=True),
         InspectorField(row=True, label="task", value=agent.task, color=FOREGROUND),
         InspectorField(row=True, label="status", value=status_word(agent.status), color=color),
-        InspectorField(row=True, label="outcome", value=agent.outcome or "—", color=MUTED),
+        InspectorField(row=True, label="outcome", value=agent.outcome or EMPTY_VALUE, color=MUTED),
         InspectorField(divider=True),
         InspectorField(row=True, label="tokens", value=str(agent.tokens), color=NAVY),
-        InspectorField(row=True, label="model", value="—", color=_DIM),
-        InspectorField(row=True, label="cost", value="—", color=_DIM),
+        InspectorField(row=True, label="model", value=EMPTY_VALUE, color=_DIM),
+        InspectorField(row=True, label="cost", value=EMPTY_VALUE, color=_DIM),
     ]
     actions: list[InspectorAction] = [
         InspectorAction(key="t", label="open trace", primary=True, action="trace"),
@@ -107,10 +109,10 @@ class AgentsView(CockpitView):  # type: ignore[misc]
                         TableCell(status_word(agent.status), color=color),
                         TableCell(agent.role, color=FOREGROUND),
                         TableCell(agent.task, color=MUTED),
-                        TableCell("—", color=_DIM, align="right"),
-                        TableCell("—", color=_DIM, align="right"),
+                        TableCell(EMPTY_VALUE, color=_DIM, align="right"),
+                        TableCell(EMPTY_VALUE, color=_DIM, align="right"),
                         TableCell(
-                            str(agent.tokens) if agent.tokens else "—",
+                            str(agent.tokens) if agent.tokens else EMPTY_VALUE,
                             color=NAVY,
                             align="right",
                         ),
@@ -173,10 +175,10 @@ class AgentsView(CockpitView):  # type: ignore[misc]
                         TableCell(status_word(agent.status), color=color),
                         TableCell(agent.role, color=FOREGROUND),
                         TableCell(agent.task, color=MUTED),
-                        TableCell("—", color=_DIM, align="right"),
-                        TableCell("—", color=_DIM, align="right"),
+                        TableCell(EMPTY_VALUE, color=_DIM, align="right"),
+                        TableCell(EMPTY_VALUE, color=_DIM, align="right"),
                         TableCell(
-                            str(agent.tokens) if agent.tokens else "—",
+                            str(agent.tokens) if agent.tokens else EMPTY_VALUE,
                             color=NAVY,
                             align="right",
                         ),

@@ -1,16 +1,18 @@
 """
-Hachi Cockpit — placeholder / gap data.
+Hachi Cockpit placeholder / gap data.
 
 Provides representative placeholder values for every model type so the cockpit
 is always demonstrable even when the gateway is unreachable or an endpoint
 errors.  Values mirror the mock data baked into the Hachi Cockpit design HTML
 (the ``state`` / ``tableData`` / ``inspectorData`` objects).
 
-Expose ``DATA_GAPS`` — a frozenset naming any domain still considered preview
+Expose ``DATA_GAPS``, a frozenset naming any domain still considered preview
 (currently empty, all endpoints are wired).
 """
 
 from __future__ import annotations
+
+from hachi.core.display import EMPTY_VALUE
 
 from .models import (
     ActivityEvent,
@@ -43,7 +45,7 @@ from .models import (
     TrustBarSnapshot,
 )
 
-# Domains still considered preview (none at this time — all endpoints wired).
+# Domains still considered preview (none at this time; all endpoints are wired).
 DATA_GAPS: frozenset[str] = frozenset()
 
 
@@ -105,9 +107,7 @@ def placeholder_memory() -> MemorySnapshot:
             MemGroup(
                 id="agent_profile",
                 title="Agent profile",
-                facts=(
-                    Fact(id="f3", text="Hachi runs in lightning tier", source="config"),
-                ),
+                facts=(Fact(id="f3", text="Hachi runs in lightning tier", source="config"),),
             ),
         ),
         blocked=(
@@ -188,9 +188,7 @@ def placeholder_spend() -> SpendSnapshot:
             SpendTurn(n=3, in_t=1620, out=390, cost=0.0017),
         ),
         tidies=(SpendTidy(ts="2026-06-18T10:00:00Z", before=8200, after=1200),),
-        models=(
-            SpendModel(name="claude-haiku-4-5", tokens=5120, cost=0.0049, color="#C2703D"),
-        ),
+        models=(SpendModel(name="claude-haiku-4-5", tokens=5120, cost=0.0049, color="#C2703D"),),
     )
 
 
@@ -249,7 +247,7 @@ def placeholder_active_jobs() -> list[TaskRow]:
     return [
         TaskRow(
             id="job-001",
-            title="Summarise project notes",
+            title="Summarize project notes",
             status="working",
             progress=0.5,
             spent=0.0,
@@ -319,7 +317,7 @@ def placeholder_agents() -> list[AgentRow]:
             role="writer",
             task="Draft summary paragraph",
             status="working",
-            outcome="—",
+            outcome=EMPTY_VALUE,
             tokens=0,
         ),
     ]
@@ -385,8 +383,8 @@ def placeholder_mcp_servers() -> list[McpServer]:
             name="filesystem",
             status="connected",
             tools=5,
-            transport="—",
-            uptime="—",
+            transport=EMPTY_VALUE,
+            uptime=EMPTY_VALUE,
             err="",
         ),
     ]

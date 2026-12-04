@@ -1,4 +1,4 @@
-"""DashboardView — Cockpit home "Pulse" panel (Wave-3 implementation).
+"""DashboardView: Cockpit home "Pulse" panel.
 
 2-column grid of 6 bordered panels:
   activity · needs-you · the pack · spend today · work queue · recent (audit tail)
@@ -13,6 +13,7 @@ from textual.app import ComposeResult
 from textual.containers import Grid
 from textual.widgets import Static
 
+from hachi.core.display import EMPTY_VALUE
 from hachi.tui import art as _art
 from hachi.tui.cockpit.base import CockpitView
 from hachi.tui.theme import (
@@ -90,8 +91,8 @@ def _spend_text(tb: object) -> Text:
     cost = getattr(tb, "total_cost_usd", 0.0)
     jobs = getattr(tb, "active_job_count", 0)
     approvals = getattr(tb, "approval_count", 0)
-    model = getattr(tb, "model", "—")
-    tier = getattr(tb, "tier", "—")
+    model = getattr(tb, "model", EMPTY_VALUE)
+    tier = getattr(tb, "tier", EMPTY_VALUE)
 
     t.append("  cost       ", style=MUTED)
     t.append(f"${cost:.4f}", style=GREEN)
@@ -153,7 +154,7 @@ def _recent_text(audit: list) -> Text:  # type: ignore[type-arg]
 
 
 class DashboardView(CockpitView):  # type: ignore[misc]
-    """Cockpit home — 2-column grid of 6 bordered panels (Pulse view).
+    """Cockpit home: 2-column grid of 6 bordered panels (Pulse view).
 
     Layout
     ------
@@ -170,8 +171,8 @@ class DashboardView(CockpitView):  # type: ignore[misc]
 
     Hooks
     -----
-    decide_top(action)  — approve/deny the top pending approval via
-                          data.decide_approval(top.id, action), then re-populates.
+    decide_top(action): approve/deny the top pending approval via
+                        data.decide_approval(top.id, action), then re-populates.
     """
 
     view_id: ClassVar[str] = "dashboard"

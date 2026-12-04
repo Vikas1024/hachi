@@ -1,9 +1,9 @@
 #!/usr/bin/env python
-"""SessionStart hook — inject Hachi's regression memory + repo state into context.
+"""SessionStart hook: inject Hachi's regression memory and repo state into context.
 
-So a fresh agent never starts cold: the gate command, the current branch, and the
-top bug-bank "Avoid:" rules are loaded before planning begins. Never blocks — on any
-error it emits nothing and exits 0.
+A fresh agent gets the gate command, the current branch, and the top bug-bank
+"Avoid:" rules before planning begins. Never blocks: on any error it emits nothing
+and exits 0.
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ def _git(root: Path, *args: str) -> str:
 
 
 def _top_avoids(root: Path, limit: int = 8) -> list[str]:
-    """Extract `BB-N — title — Avoid: …` one-liners from docs/bug-bank.md."""
+    """Extract `BB-N title → avoid rule` one-liners from docs/bug-bank.md."""
     bb = root / "docs" / "bug-bank.md"
     if not bb.exists():
         return []
@@ -42,19 +42,22 @@ def _top_avoids(root: Path, limit: int = 8) -> list[str]:
     i = 0
     while i < len(lines) and len(out) < limit:
         line = lines[i]
-        m = re.match(r"^###\s+(BB-\d+)\s+—\s+(.+?)\s*$", line)
+        # Headings are "### BB-N: title", or the original "### BB-N <em dash> title".
+        # prose: off
+        m = re.match(r"^###\s+(BB-\d+)(?:\s+\u2014\s+|:\s+)(.+?)\s*$", line)
+        # prose: on
         if m:
             title = f"{m.group(1)} {m.group(2)}"
             i += 1
             continue
-        a = re.match(r"^-\s+\*\*Avoid:\*\*\s+(.+)$", line)
+        a = re.match(r"^-\s+(?:\*\*Avoid:\*\*|Avoid:)\s+(.+)$", line)
         if a and title:
             # Join wrapped continuation lines so the injected rule is complete, not a fragment.
             parts = [a.group(1).strip()]
             j = i + 1
             while j < len(lines):
                 nxt = lines[j]
-                if not nxt.strip() or nxt.lstrip().startswith(("- **", "###", "<!--")):
+                if not nxt.strip() or nxt.lstrip().startswith(("- ", "###", "<!--")):
                     break
                 parts.append(nxt.strip())
                 j += 1
@@ -76,16 +79,19 @@ def main() -> int:
         dirty = [ln for ln in _git(root, "status", "--porcelain").splitlines() if ln.strip()]
         avoids = _top_avoids(root)
 
+        # This text goes into the agent's context, so it is written for a model.
+        # prose: off
         lines = [
             "Hachi guardrails — session warm-up:",
             "• Gate: run `uv run python scripts/preflight.py` and get it GREEN before proposing any push.",
             f"• Branch: {branch} · {len(dirty)} uncommitted file(s). Never push to main without the user's explicit OK.",
-            "• Map: ARCHITECTURE.md · Decisions/ADRs: docs/DECISIONS.md · .og spec: docs/reference/objectgraph-spec.md",
+            "• Map: docs/architecture/README.md · Decisions/ADRs: docs/DECISIONS.md · .og spec: docs/reference/objectgraph-spec.md",
             "• Regression law: for every bug, write a failing test FIRST, then fix, then lock it in docs/bug-bank.md.",
         ]
         if avoids:
             lines.append("• Bug bank (docs/bug-bank.md) — do NOT re-introduce:")
             lines.extend(f"    - {a}" for a in avoids)
+        # prose: on
 
         payload = {
             "hookSpecificOutput": {

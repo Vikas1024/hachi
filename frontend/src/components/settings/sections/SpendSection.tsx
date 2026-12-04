@@ -1,4 +1,4 @@
-// SpendSection — per-task and daily spend caps + today's spend bar + breakdown.
+// SpendSection: per-task and daily spend caps + today's spend bar + breakdown.
 // Caps persist live on commit (Enter / blur) via PUT /config/limits.
 // FIX 4: breakdown section fetches /spend and /spend/daily for per-model,
 // per-modality, per-session, and cumulative data (C-SPEND).
@@ -9,6 +9,7 @@ import { Icon } from '../../icons/Icon';
 import { setLimitsLive } from '../../../lib/data/domains/config';
 import { cardStyle, sectionHeadingStyle, PanelHeader } from '../shared';
 import { apiGet } from '../../../lib/data/client';
+import { EMPTY_VALUE } from '../../../lib/ui/format';
 
 // ---- C-SPEND contract shapes (backend may not expose all fields yet) ----
 
@@ -190,12 +191,12 @@ interface SpendBreakdownProps {
 }
 
 function usd(v: number | undefined): string {
-  if (v == null) return '—';
+  if (v == null) return EMPTY_VALUE;
   return `$${v.toFixed(4)}`;
 }
 
 function tok(v: number | undefined): string {
-  if (v == null) return '—';
+  if (v == null) return EMPTY_VALUE;
   if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(1)}M`;
   if (v >= 1_000) return `${(v / 1_000).toFixed(1)}K`;
   return String(v);
@@ -242,7 +243,7 @@ function SpendBreakdown({ data, loading }: SpendBreakdownProps) {
   if (!hasModels && !hasModalities && !hasCumulative && !hasSession) {
     return (
       <div style={{ fontSize: 12, color: 'var(--hachi-muted)', fontStyle: 'italic' }}>
-        No breakdown data yet — start a conversation to see per-model costs.
+        No breakdown data yet. Start a conversation to see per-model costs.
       </div>
     );
   }
@@ -434,7 +435,7 @@ export default function SpendSection() {
       await setLimitsLive(s.taskCap, s.dailyCap);
       showToast('Spend limits saved', 'success');
     } catch {
-      showToast('Could not save limits — please try again', 'blocked');
+      showToast('Could not save limits. Try again', 'blocked');
     }
   }
 

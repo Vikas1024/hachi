@@ -1,10 +1,10 @@
-﻿"""
-Hachi Cockpit â€” display models.
+"""
+Hachi Cockpit display models.
 
 Frozen dataclasses mirroring ``frontend/src/lib/data/types.ts``.
 Every class exposes a ``from_api(d: dict[str, Any]) -> Self`` classmethod that
 adapts raw gateway JSON to the model, replicating the TypeScript
-domain-adapter logic (defaults / fallbacks / normalisation included).
+domain-adapter logic (defaults / fallbacks / normalization included).
 """
 
 from __future__ import annotations
@@ -13,6 +13,8 @@ import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal
+
+from hachi.core.display import EMPTY_VALUE
 
 # ---------------------------------------------------------------------------
 # Helpers (private)
@@ -89,7 +91,7 @@ def _humanize_schedule(kind: str, cron: str | None, interval_seconds: float | No
 
 def _humanize_next_run(next_run: str | None) -> str:
     if not next_run:
-        return "â€”"
+        return EMPTY_VALUE
     try:
         d = datetime.fromisoformat(next_run.replace("Z", "+00:00"))
         now = datetime.now(tz=UTC)
@@ -109,12 +111,12 @@ def _humanize_next_run(next_run: str | None) -> str:
 
 def _format_ts(iso_ts: str | None) -> str:
     if not iso_ts:
-        return "â€”"
+        return EMPTY_VALUE
     try:
         d = datetime.fromisoformat(iso_ts.replace("Z", "+00:00"))
         return d.strftime("%H:%M:%S")
     except Exception:
-        return iso_ts or "â€”"
+        return iso_ts or EMPTY_VALUE
 
 
 # ---------------------------------------------------------------------------
@@ -215,7 +217,7 @@ class AuditEntry:
         }
         decision = decision_map.get(raw_decision, raw_decision)
         return cls(
-            ts=_format_ts(None),  # no ts from gateway â€” use now
+            ts=_format_ts(None),  # no ts from gateway; use now
             op=d.get("operation") or d.get("tool") or "unknown",
             target=d.get("target") or "",
             policy=d.get("reason") or d.get("operation") or "",
@@ -592,9 +594,7 @@ class SpendSnapshot:
     def from_api(cls, d: dict[str, Any]) -> SpendSnapshot:
         turns = tuple(SpendTurn.from_api(t) for t in (d.get("turns") or []))
         tidies = tuple(SpendTidy.from_api(t) for t in (d.get("tidies") or []))
-        models = tuple(
-            SpendModel.from_api(m, i) for i, m in enumerate(d.get("models") or [])
-        )
+        models = tuple(SpendModel.from_api(m, i) for i, m in enumerate(d.get("models") or []))
         return cls(turns=turns, tidies=tidies, models=models)
 
 
@@ -700,8 +700,8 @@ class McpServer:
             name=d.get("name") or "unknown",
             status=status_map.get(raw_status, "starting"),
             tools=d.get("tool_count") or 0,
-            transport="â€”",
-            uptime="â€”",
+            transport=EMPTY_VALUE,
+            uptime=EMPTY_VALUE,
             err="",
         )
 
@@ -860,9 +860,9 @@ class AgentRow:
         }
         return cls(
             role=d.get("role") or "agent",
-            task=d.get("summary") or "â€”",
+            task=d.get("summary") or EMPTY_VALUE,
             status=status_map.get(d.get("status") or "", "pending"),
-            outcome=d.get("summary") or d.get("status") or "â€”",
+            outcome=d.get("summary") or d.get("status") or EMPTY_VALUE,
             tokens=0,
         )
 
@@ -967,7 +967,7 @@ class TrustBarSnapshot:
         return cls(
             tier=config.tier if config else "guided",
             safety=config.safety if config else "standard",
-            model=config.model if config else "â€”",
+            model=config.model if config else EMPTY_VALUE,
             approval_count=len(approvals),
             active_job_count=len(jobs),
             total_cost_usd=sum(m.cost for m in spend.models) if spend else 0.0,
@@ -983,6 +983,3 @@ class DashboardSnapshot:
     pending_approvals: tuple[Approval, ...]
     recent_sessions: tuple[SessionInfo, ...]
     trust_bar: TrustBarSnapshot
-
-
-

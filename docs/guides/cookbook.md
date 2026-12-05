@@ -250,14 +250,14 @@ hachi memory import ~/Downloads/conversations.json --format chatgpt
 # Dry run: shows what would be imported without writing anything
 hachi memory import ~/Downloads/conversations.json --dry-run
 
-# Import history only (skip MemoryVault semantic indexing)
+# Import history only (skip the summary facts in long-term memory)
 hachi memory import ~/Downloads/conversations.json --no-memory
 
 # JSON output for scripting
 hachi memory import ~/Downloads/conversations.json --json
 ```
 
-Each conversation becomes a searchable session and a MemoryVault fact.
+Each conversation becomes a searchable session and a summary fact in long-term memory, in whichever backend `[memory]` configures.
 After import, `hachi session list` shows the imported conversations with their original titles.
 
 ## Work with sessions
@@ -509,7 +509,7 @@ Common issues:
 | Symptom | Fix |
 |---------|-----|
 | `ANTHROPIC_API_KEY not set` | Export the key or run `hachi setup` |
-| `ChromaDB unavailable` | `uv sync --extra memory` |
+| `hachi doctor` shows `memory_backend` as `fts5_only` | `uv sync --extra memory` |
 | `python-pptx not found` | `uv sync --extra presentations` |
 | `Google OAuth failed` | Check `client_id`/`client_secret` in settings.toml |
 | TUI won't start on Windows | Ensure Windows Terminal or a VT100-capable console |

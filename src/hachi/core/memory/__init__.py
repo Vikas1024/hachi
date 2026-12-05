@@ -2,7 +2,7 @@
 
 Code outside this package imports only the names below. The modules inside are
 private: ``_session`` keeps a session's conversation and extracts facts from it,
-``_vault`` is the ChromaDB store, ``_writer`` and ``_index`` write and search the
+``_writer`` and ``_index`` write and search the
 ``.og`` memory files, ``_vectors`` and ``_embeddings`` add vector search, and
 ``_provider`` is the interface the rest of Hachi talks to, and ``_backends``
 picks the backend that implements it.
@@ -12,9 +12,10 @@ from hachi.core.memory._backends import (
     SEMANTIC_MEMORY_INSTALL,
     describe_backend,
     effective_backend,
+    open_memory,
     resolve_provider,
 )
-from hachi.core.memory._chroma_provider import ChromaMemoryProvider
+from hachi.core.memory._backup import MEMORY_FOLDER, RECORDS_FILE, back_up_memory
 from hachi.core.memory._conversation import ConversationMemory, IterationState
 from hachi.core.memory._embeddings import (
     MINILM_NAME,
@@ -23,7 +24,6 @@ from hachi.core.memory._embeddings import (
     download_minilm,
 )
 from hachi.core.memory._episodes import add_episodes, save_session_episode
-from hachi.core.memory._exporter import ExportResult, chroma_to_files
 from hachi.core.memory._file_providers import FTS5MemoryProvider, SqliteMemoryProvider
 from hachi.core.memory._gardener import (
     GardeningProposal,
@@ -42,25 +42,36 @@ from hachi.core.memory._graph_recall import build_graph_recall_section
 from hachi.core.memory._importer import ImportResult, ingest, parse_file
 from hachi.core.memory._in_memory_provider import InMemoryProvider
 from hachi.core.memory._index import MemoryIndex, rrf_merge
-from hachi.core.memory._profiles import LIMIT_REACHED, PROFILE_LIMIT, Profile
-from hachi.core.memory._provider import MemoryProvider, MemoryUnavailableError
+from hachi.core.memory._llm_client import get_llm_client
+from hachi.core.memory._profiles import (
+    LIMIT_REACHED,
+    PROFILE_CATEGORIES,
+    PROFILE_LIMIT,
+    Profile,
+)
+from hachi.core.memory._provider import MemoryCounts, MemoryProvider, MemoryUnavailableError
+from hachi.core.memory._records import (
+    Delegation,
+    LoggedDelegation,
+    MemoryRecords,
+    QuarantinedWrite,
+)
 from hachi.core.memory._session import MemoryManager, build_episode_summary, extract_facts
 from hachi.core.memory._snapshot import file_snapshot
-from hachi.core.memory._user_profile import CorrectionLog, UserProfileStore
-from hachi.core.memory._vault import MemoryVault, get_memory_vault
 from hachi.core.memory._vectors import VectorStore, vector_search_supported
 from hachi.core.memory._writer import MemoryNode, MemoryWriter
 
 __all__ = [
     "LIMIT_REACHED",
+    "MEMORY_FOLDER",
     "MINILM_NAME",
+    "PROFILE_CATEGORIES",
     "PROFILE_LIMIT",
+    "RECORDS_FILE",
     "SEMANTIC_MEMORY_INSTALL",
-    "ChromaMemoryProvider",
     "ConversationMemory",
-    "CorrectionLog",
+    "Delegation",
     "EmbeddingError",
-    "ExportResult",
     "FTS5MemoryProvider",
     "GardeningProposal",
     "GardeningResult",
@@ -68,24 +79,26 @@ __all__ = [
     "ImportResult",
     "InMemoryProvider",
     "IterationState",
+    "LoggedDelegation",
+    "MemoryCounts",
     "MemoryGardener",
     "MemoryIndex",
     "MemoryManager",
     "MemoryNode",
     "MemoryProvider",
+    "MemoryRecords",
     "MemoryUnavailableError",
-    "MemoryVault",
     "MemoryWriter",
     "MiniLMEmbedder",
     "Profile",
     "ProposalKind",
+    "QuarantinedWrite",
     "SqliteMemoryProvider",
-    "UserProfileStore",
     "VectorStore",
     "add_episodes",
+    "back_up_memory",
     "build_episode_summary",
     "build_graph_recall_section",
-    "chroma_to_files",
     "compose_resume_pack",
     "describe_backend",
     "download_minilm",
@@ -93,8 +106,9 @@ __all__ = [
     "expand_graph",
     "extract_facts",
     "file_snapshot",
-    "get_memory_vault",
+    "get_llm_client",
     "ingest",
+    "open_memory",
     "parse_file",
     "parse_memory_file",
     "resolve_provider",

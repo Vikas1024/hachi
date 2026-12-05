@@ -11,6 +11,15 @@ APP_NAME = "hachi"
 
 @dataclass(slots=True)
 class HachiPaths:
+    """Hachi's folders, and the files and folders inside them.
+
+    Attributes:
+        config_dir: Settings, permissions, and credentials.
+        data_dir: What Hachi keeps for you, such as the memory files and skills.
+        cache_dir: What Hachi can download or build again, such as embedding models.
+        state_dir: Databases and state, such as sessions and indexes.
+    """
+
     config_dir: Path
     data_dir: Path
     cache_dir: Path
@@ -39,10 +48,6 @@ class HachiPaths:
     @property
     def sessions_db(self) -> Path:
         return self.state_dir / "sessions.db"
-
-    @property
-    def chroma_dir(self) -> Path:
-        return self.data_dir / "chroma_vault"
 
     @property
     def tui_state_db(self) -> Path:
@@ -83,6 +88,11 @@ class HachiPaths:
         return self.state_dir / "memory_index.db"
 
     @property
+    def memory_records_db(self) -> Path:
+        """SQLite records kept outside the memory files, such as the blocked writes."""
+        return self.state_dir / "memory_records.db"
+
+    @property
     def blobs_dir(self) -> Path:
         """Root directory for raw file blobs used by file attachments."""
         return self.data_dir / "blobs"
@@ -115,6 +125,7 @@ class HachiPaths:
 
 
 def get_hachi_paths() -> HachiPaths:
+    """Return Hachi's folders in the OS's standard places for the current user."""
     dirs = PlatformDirs(appname=APP_NAME, appauthor=False, ensure_exists=False)
     return HachiPaths(
         config_dir=Path(dirs.user_config_path),
@@ -125,6 +136,7 @@ def get_hachi_paths() -> HachiPaths:
 
 
 def ensure_directories(paths: HachiPaths) -> None:
+    """Create Hachi's folders and the skills folder, if they don't exist."""
     for directory in (
         paths.config_dir,
         paths.data_dir,

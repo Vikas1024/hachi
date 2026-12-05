@@ -21,9 +21,13 @@ import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from hachi.core.atomic_io import atomic_write_text
+from hachi.core.memory_guard import scan as guard_scan
+
+if TYPE_CHECKING:
+    from hachi.core.memory._records import MemoryRecords
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +51,8 @@ class MemoryNode:
     edges: list[str] = field(default_factory=list)
     # Optional status field used by task nodes ("open" | "done" | "blocked")
     status: str = ""
+    # When the node was saved, as an ISO 8601 time; empty means now.
+    updated: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -105,7 +111,7 @@ def _node_block(node: MemoryNode, session_id: str = "") -> str:
         if e:
             lines.append(e)
     lines += [
-        f"->[:updated={_ts()}]",
+        f"->[:updated={_one_line(node.updated) or _ts()}]",
         "::dense",
         _inert(node.dense),
         "",
@@ -146,15 +152,26 @@ class MemoryWriter:
     """Appends typed MemoryNode objects to the correct memory/*.og files.
 
     Each call to write_nodes():
-    1. Groups nodes by their target file.
-    2. Reads existing node IDs from each file to avoid duplicates.
-    3. Appends new nodes only.
-    4. Optionally triggers an index refresh on the attached MemoryIndex.
+    1. Drops the nodes the memory guard flags, keeping them in ``records`` if given.
+    2. Groups nodes by their target file.
+    3. Reads existing node IDs from each file to avoid duplicates.
+    4. Appends new nodes only.
+    5. Optionally triggers an index refresh on the attached MemoryIndex.
     """
 
-    def __init__(self, memory_dir: Path, graph_index: Any = None) -> None:
+    def __init__(
+        self, memory_dir: Path, graph_index: Any = None, records: MemoryRecords | None = None
+    ) -> None:
+        """Create the writer.
+
+        Args:
+            memory_dir: The folder that holds the memory files.
+            graph_index: The keyword index to refresh after each write, if any.
+            records: The store that keeps the nodes the memory guard flags, if any.
+        """
         self._memory_dir = memory_dir
         self._graph_index = graph_index  # optional MemoryIndex; refreshed after writes
+        self._records = records
 
     def write_fact(self, content: str, category: str = "workspace_state") -> str:
         """Convenience: write a single unstructured fact as a ``fact`` node.
@@ -174,7 +191,8 @@ class MemoryWriter:
         node = MemoryNode(
             name=node_name,
             role="fact",
-            dense=content[:200],
+            # The whole fact (BB-151).
+            dense=content,
             keywords=[category],
         )
         self.write_nodes([node])
@@ -221,6 +239,7 @@ class MemoryWriter:
                         ``->[:by=agent:<by_agent>]`` edge to every node so
                         the memory gardener can trace which sub-agent wrote it.
         """
+        nodes = [node for node in nodes if self._passes_guard(node)]
         if not nodes:
             return 0
 
@@ -238,6 +257,7 @@ class MemoryWriter:
                     person_slug=n.person_slug,
                     edges=list(n.edges) + [provenance_edge],
                     status=n.status,
+                    updated=n.updated,
                 )
                 for n in nodes
             ]
@@ -274,6 +294,17 @@ class MemoryWriter:
 
         logger.debug("MemoryWriter: wrote %d nodes to %d files", written, len(by_file))
         return written
+
+    def _passes_guard(self, node: MemoryNode) -> bool:
+        """Return whether the memory guard passes a node's text, keeping it if not (BB-148)."""
+        is_safe, threat_id = guard_scan(node.dense)
+        if is_safe:
+            return True
+        threat = threat_id or "unknown"
+        logger.warning("MemoryGuard blocked node %s: threat=%s", node.name, threat)
+        if self._records is not None:
+            self._records.quarantine(node.dense, node.role, threat)
+        return False
 
     def write_episode(
         self, session_id: str, summary: str, keywords: list[str] | None = None

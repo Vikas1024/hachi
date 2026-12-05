@@ -16,13 +16,17 @@ Lifecycle hooks:
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from hachi.core.errors import HachiError
 from hachi.core.memory._listing import MemoryListing
 
 if TYPE_CHECKING:
+    from hachi.core.memory._index import MemoryIndex
     from hachi.core.memory._profiles import Profile
+    from hachi.core.memory._records import Delegation, LoggedDelegation
+    from hachi.core.memory._writer import MemoryWriter
 
 
 class MemoryUnavailableError(HachiError):
@@ -37,13 +41,47 @@ class MemoryUnavailableError(HachiError):
         super().__init__(detail, code="memory.unavailable")
 
 
+@dataclass(frozen=True)
+class MemoryCounts:
+    """How much a memory backend holds, as ``hachi memory stats`` shows it.
+
+    Attributes:
+        core_memory: Workspace facts.
+        user_profile: Facts in the user's profile.
+        agent_profile: The agent's directives.
+        delegation_log: Logged delegations.
+        quarantine: Writes the memory guard blocked.
+    """
+
+    core_memory: int = 0
+    user_profile: int = 0
+    agent_profile: int = 0
+    delegation_log: int = 0
+    quarantine: int = 0
+
+
 class MemoryProvider(ABC):
     """Abstract memory backend interface.
 
     Subclass this to create custom memory backends. Only upsert, search,
     delete, and initialize are required. All lifecycle hooks have no-op
     defaults so backends only implement what they need.
+
+    Attributes:
+        reads_memory_files: True for a backend that keeps its memory in the ``.og``
+            memory files and needs the keyword index and writer over them, which
+            :meth:`attach_memory_files` gives it.
     """
+
+    reads_memory_files: ClassVar[bool] = False
+
+    def attach_memory_files(self, index: MemoryIndex, writer: MemoryWriter) -> None:  # noqa: B027 (a backend that reads the memory files overrides it)
+        """Give the backend the keyword index and writer over the memory files.
+
+        Args:
+            index: The keyword index over the memory files.
+            writer: The writer for the memory files.
+        """
 
     @abstractmethod
     def initialize(self, brain_dir: str) -> None:
@@ -122,13 +160,29 @@ class MemoryProvider(ABC):
         """Return how many facts a profile holds; a backend without profiles holds none."""
         return 0
 
-    def save_episode(self, session_id: str, summary: str, started_at: str) -> str:  # noqa: ARG002 (a default; backends with episodes override it)
+    def delete_profile_fact(self, profile: Profile, fact_id: str) -> bool:  # noqa: ARG002 (a default; backends with profiles override it)
+        """Remove a fact from the user's or the agent's profile.
+
+        Args:
+            profile: ``user`` or ``agent``.
+            fact_id: The fact's id.
+
+        Returns:
+            True when the fact was removed; a backend whose deletes are idempotent,
+            also returns True for an id the profile doesn't hold.
+        """
+        return False
+
+    def count_memory(self) -> MemoryCounts:
+        """Return how much the backend holds; a backend that keeps nothing holds none."""
+        return MemoryCounts()
+
+    def save_episode(self, session_id: str, summary: str) -> str:  # noqa: ARG002 (a default; backends with episodes override it)
         """Save a digest of what a session did, replacing the session's earlier one.
 
         Args:
             session_id: The session.
             summary: The digest of its turns.
-            started_at: When the session started, as an ISO 8601 time.
 
         Returns:
             The episode's id, ``BLOCKED:<threat>`` when the memory guard refused it, or
@@ -138,6 +192,21 @@ class MemoryProvider(ABC):
 
     def search_episodes(self, query: str, top_k: int = 3) -> list[dict[str, Any]]:  # noqa: ARG002
         """Find the past-session episodes nearest to a query; a backend without them finds none."""
+        return []
+
+    def log_delegation(self, delegation: Delegation) -> str:  # noqa: ARG002 (a default; backends with a log override it)
+        """Log a delegated task that ended.
+
+        Args:
+            delegation: The task and how it ended.
+
+        Returns:
+            The log entry's id, or an empty string for a backend that keeps no log.
+        """
+        return ""
+
+    def search_delegations(self, query: str, top_k: int = 10) -> list[LoggedDelegation]:  # noqa: ARG002
+        """Find logged delegations for a query; a backend without a log finds none."""
         return []
 
     def read_listing(self) -> MemoryListing:

@@ -37,7 +37,7 @@ from hachi.cli.commands.session import session_app
 from hachi.cli.commands.skill import skill_app
 from hachi.core.config_loader import load_effective_config, write_global_config
 from hachi.core.credential_vault import CredentialVault
-from hachi.core.memory import describe_backend
+from hachi.core.memory import MEMORY_FOLDER, RECORDS_FILE, back_up_memory, describe_backend
 from hachi.core.onboarding import (
     OnboardingService,
     default_api_key_env_for,
@@ -216,7 +216,7 @@ class _InProcessGatewayRuntime:
         self._agents_lock = threading.Lock()
         # Per-session chat serialization.
         # Concurrent chat() calls for the SAME session race on shared agent state
-        # and ChromaDB writes.  A per-session lock serializes them while leaving
+        # and memory writes.  A per-session lock serializes them while leaving
         # DIFFERENT sessions fully concurrent.
         # _chat_locks is guarded by _agents_lock for creation/deletion.
         self._chat_locks: dict[str, threading.Lock] = {}
@@ -366,7 +366,7 @@ class _InProcessGatewayRuntime:
         """Send *prompt* to the session's agent and return the reply.
 
         Concurrent calls for the **same** session are serialized via a per-session
-        lock so agent state and ChromaDB writes are never interleaved.  Calls for
+        lock so agent state and memory writes are never interleaved.  Calls for
         **different** sessions proceed concurrently (each session has its own lock).
         """
         agent = self._get_agent(session_id)
@@ -936,31 +936,27 @@ class _InProcessGatewayRuntime:
     def get_memory_recall(self, query: str, top_k: int = 8) -> list[dict]:
         """Return semantic recall hits (route: GET /memory/recall).
 
-        Calls vault.semantic_search directly to preserve the similarity score, which
-        query_memory_recall (on AgentSession) drops when building its snapshot. Without
-        a vault, AgentSession.search_memory searches the memory files (BB-139).
+        Calls AgentSession.search_memory, which searches the memory files, to keep
+        the rows' scores, which query_memory_recall drops (BB-139).
         """
         with self._agents_lock:
             agent = next(iter(self._agents.values()), None)
         if agent is None:
             return []
         try:
-            if agent.vault is not None:
-                rows = agent.vault.semantic_search(query, top_k=top_k)
-            else:
-                rows = agent.search_memory(query, top_k=top_k)
+            rows = agent.search_memory(query, top_k=top_k)
         except Exception:
             return []
         results: list[dict] = []
         for row in rows:
             fact = row.get("raw_content") or row.get("content", "")
             # Redact secrets at the API boundary before returning to the
-            # client.  _redact_results() inside semantic_search() already applies the
-            # vault-local patterns; redact_secrets() adds the full secret_scanner pattern
-            # set (GitHub, Stripe, npm, JWT, …) as a second layer of defense.
+            # client.  The memory search already applies its redaction patterns;
+            # redact_secrets() adds the full secret_scanner pattern set (GitHub, Stripe,
+            # npm, JWT, …) as a second layer of defense.
             fact, _ = redact_secrets(str(fact))
             src = row.get("category", "")
-            # The row uses key "score" (from RRF merge) or "distance" (from Chroma).
+            # The row may carry "score" or "distance".
             # Tolerate absence of both keys.
             raw_score = row.get("score") or row.get("distance")
             score = str(round(float(raw_score), 2)) if raw_score is not None else ""
@@ -1602,49 +1598,33 @@ class _InProcessGatewayRuntime:
 
     # ------ Memory CRUD ------
 
-    _VAULT_GROUP_MAP: dict[str, str] = {
-        "core_memory": "upsert_fact",
-        "user_profile": "upsert_user_fact",
-        "agent_profile": "upsert_agent_fact",
-    }
+    _MEMORY_GROUPS: frozenset[str] = frozenset({"core_memory", "user_profile", "agent_profile"})
 
     def add_memory_fact(self, group: str, text: str) -> dict:
-        """Add a fact to the specified vault collection (POST /memory/facts).
+        """Add a fact to a memory group (POST /memory/facts).
 
-        Maps ``group`` to the appropriate upsert method on MemoryVault:
-          - ``core_memory``   → vault.upsert_fact
-          - ``user_profile``  → vault.upsert_user_fact
-          - ``agent_profile`` → vault.upsert_agent_fact
+        A ``core_memory`` fact goes to the workspace facts, and a ``user_profile`` or
+        ``agent_profile`` fact to that profile, through the session's memory provider.
 
         Args:
-            group: Collection name, one of core_memory, user_profile, agent_profile.
+            group: One of core_memory, user_profile, agent_profile.
             text:  Plain-text fact to persist.
 
         Returns:
-            Dict with ``id`` (the content-hash fact id, possibly prefixed with
-            ``BLOCKED:`` or ``LIMIT_REACHED`` when the vault rejects the write).
+            Dict with the fact's ``id``, or an empty id and an ``error`` that says why
+            it wasn't saved.
         """
         if not text.strip():
             raise GatewayProtocolError("text cannot be empty")
-        if group not in self._VAULT_GROUP_MAP:
+        if group not in self._MEMORY_GROUPS:
             raise GatewayProtocolError(
-                f"group must be one of: {', '.join(sorted(self._VAULT_GROUP_MAP))}"
+                f"group must be one of: {', '.join(sorted(self._MEMORY_GROUPS))}"
             )
         with self._agents_lock:
             agent = next(iter(self._agents.values()), None)
         if agent is None:
             return {"id": "", "error": "no active session"}
-        if agent.vault is None:
-            return save_fact(agent.memory_provider, text.strip(), category=group)
-        method_name = self._VAULT_GROUP_MAP[group]
-        upsert_fn = getattr(agent.vault, method_name, None)
-        if not callable(upsert_fn):
-            return {"id": "", "error": "vault method unavailable"}
-        try:
-            fact_id: str = upsert_fn(text.strip())
-        except Exception as exc:
-            return {"id": "", "error": f"vault write failed: {exc}"}
-        return {"id": fact_id}
+        return save_fact(agent.memory_provider, text.strip(), category=group)
 
     # ==========================================
     # Settings handlers: limits, permissions, MCP, skills, secrets, providers, routing
@@ -2266,13 +2246,11 @@ class _InProcessGatewayRuntime:
         return {"ok": True, "kennel_id": kennel_id, "installed": True}
 
     def delete_memory_fact(self, fact_id: str) -> dict:
-        """Delete a fact from the vault by its content-hash id (DELETE /memory/facts/{fact_id}).
-
-        Tries to delete from all three collections; Chroma deletes are idempotent
-        on missing IDs so multi-collection sweep is safe.
+        """Delete a fact by its id (DELETE /memory/facts/{fact_id}).
 
         Args:
-            fact_id: SHA-256 content hash returned by any upsert method.
+            fact_id: The fact's id, which names its memory file, such as
+                ``profile:pref-1a2b3c``.
 
         Returns:
             Dict with ``ok`` boolean.
@@ -2283,21 +2261,9 @@ class _InProcessGatewayRuntime:
             agent = next(iter(self._agents.values()), None)
         if agent is None:
             return {"ok": False, "error": "no active session"}
-        if agent.vault is None:
-            # Without a vault, the fact is a node in the memory files (#292).
-            provider = agent.memory_provider
-            return {"ok": provider is not None and provider.delete(fact_id.strip())}
-        vault = agent.vault
-        # Try all three writable collections; each delete is idempotent on absent ids.
-        results: list[bool] = []
-        for fn_name in ("delete_fact", "delete_user_fact", "delete_agent_fact"):
-            delete_fn = getattr(vault, fn_name, None)
-            if callable(delete_fn):
-                try:
-                    results.append(bool(delete_fn(fact_id.strip())))
-                except Exception:
-                    results.append(False)
-        return {"ok": any(results)}
+        # The fact is a node in the memory files.
+        provider = agent.memory_provider
+        return {"ok": provider is not None and provider.delete(fact_id.strip())}
 
     # ------------------------------------------------------------------ #
     # Credential manager (BB-9 / cred: namespace)
@@ -5578,11 +5544,11 @@ def backup(
         show_default=False,
     ),
 ) -> None:
-    """Create a timestamped backup of session history and the memory vault.
+    """Create a timestamped backup of session history and long-term memory.
 
     Backs up (1) the sessions SQLite database via an online hot-backup, (2) the
-    ChromaDB memory-vault directory via a directory copy, and (3) the config-dir
-    files ``settings.toml`` and ``device-permissions.og`` (non-secret config only).
+    memory files and the memory records, and (3) the config-dir files
+    ``settings.toml`` and ``device-permissions.og`` (non-secret config only).
 
     Secrets (.env files) are intentionally excluded because they contain credentials
     that should be managed through your secret manager, not copied into backup dirs.
@@ -5632,17 +5598,11 @@ def backup(
     else:
         manifest.append("  sessions.db  (skipped: not yet created)")
 
-    # 2. ChromaDB memory vault (directory copy, a stop-the-world snapshot).
-    chroma_src = paths.chroma_dir
-    chroma_dest = backup_dir / "chroma_vault"
-    if chroma_src.exists():
-        try:
-            shutil.copytree(str(chroma_src), str(chroma_dest))
-            manifest.append(f"  chroma_vault/ ({chroma_src})")
-        except Exception as exc:
-            errors.append(f"chroma_vault: {exc}")
-    else:
-        manifest.append("  chroma_vault/ (skipped: not yet created)")
+    # 2. The memory files and the memory records; the index is rebuilt from the files.
+    try:
+        manifest += back_up_memory(paths, backup_dir)
+    except Exception as exc:
+        errors.append(f"memory: {exc}")
 
     # 3. Config files (non-secret): settings.toml + device-permissions.og
     for config_file in (paths.global_config_toml, paths.permissions_file):
@@ -5719,8 +5679,8 @@ def _restore_file(source: Path, destination: Path) -> None:
             raise
 
 
-def _restore_vault(source: Path, destination: Path) -> None:
-    """Copy before moving the live vault, and put it back if publishing fails."""
+def _restore_folder(source: Path, destination: Path) -> None:
+    """Copy before moving the live folder, and put it back if publishing fails."""
     import shutil
     from tempfile import mkdtemp
 
@@ -5728,29 +5688,52 @@ def _restore_vault(source: Path, destination: Path) -> None:
 
     with file_lock(destination):
         staging_dir = Path(mkdtemp(prefix=f".{destination.name}-restore-", dir=destination.parent))
-        staged_vault = staging_dir / "new"
-        old_vault = staging_dir / "previous"
+        staged = staging_dir / "new"
+        previous = staging_dir / "previous"
         published = False
         try:
-            shutil.copytree(source, staged_vault)
+            shutil.copytree(source, staged)
             try:
                 if destination.exists():
-                    destination.replace(old_vault)
-                staged_vault.replace(destination)
+                    destination.replace(previous)
+                staged.replace(destination)
                 published = True
-            # Catch interrupts too so the previous vault is restored before control exits.
+            # Catch interrupts too so the previous folder is restored before control exits.
             except BaseException:
-                if old_vault.exists() and not destination.exists():
+                if previous.exists() and not destination.exists():
                     try:
-                        old_vault.replace(destination)
+                        previous.replace(destination)
                     except OSError as exc:
                         raise OSError(
-                            f"Could not put back the previous vault at {old_vault}"
+                            f"Could not put back the previous folder at {previous}"
                         ) from exc
                 raise
         finally:
-            if published or not old_vault.exists():
+            if published or not previous.exists():
                 shutil.rmtree(staging_dir, ignore_errors=True)
+
+
+def _restore_memory(src: Path, memory_dir: Path, records_db: Path) -> tuple[list[str], list[str]]:
+    """Put back the memory folder and the memory records from the backup at *src*.
+
+    Returns:
+        The lines saying what was restored or skipped, and the errors.
+    """
+    restored: list[str] = []
+    errors: list[str] = []
+    for name, dest, put_back in (
+        (MEMORY_FOLDER, memory_dir, _restore_folder),
+        (RECORDS_FILE, records_db, _restore_file),
+    ):
+        if not (src / name).exists():
+            restored.append(f"  {name}  (skipped: not in backup)")
+            continue
+        try:
+            put_back(src / name, dest)
+            restored.append(f"  {name}  → {dest}")
+        except Exception as exc:
+            errors.append(f"{name}: {exc}")
+    return restored, errors
 
 
 @app.command("restore")
@@ -5766,17 +5749,16 @@ def restore(
         help="Skip the confirmation prompt (required for non-interactive / CI use).",
     ),
 ) -> None:
-    """Restore session history and memory vault from a backup directory.
+    """Restore session history and long-term memory from a backup directory.
 
-    WARNING: This operation overwrites live data.  The current sessions database and
-    memory vault will be replaced with the contents of the backup.  Any data created
-    after the backup was taken will be lost.
+    WARNING: This operation overwrites live data.  The current sessions database,
+    memory files, and memory records will be replaced with the contents of the
+    backup.  Any data created after the backup was taken will be lost.
 
     Requires ``--yes`` or interactive confirmation to proceed.
 
-    The gateway must not be running when restoring the memory vault (ChromaDB does
-    not support concurrent writers); the sessions database can be restored safely
-    (the hot-backup copy is consistent).
+    Stop the gateway before restoring, so no session writes the memory files while
+    they are replaced; the memory index is rebuilt from the restored files.
     """
     paths = get_hachi_paths()
     src = Path(src)
@@ -5813,17 +5795,10 @@ def restore(
     else:
         restored.append("  sessions.db  (skipped: not in backup)")
 
-    # 2. ChromaDB memory vault.
-    chroma_src = src / "chroma_vault"
-    chroma_dest = paths.chroma_dir
-    if chroma_src.exists():
-        try:
-            _restore_vault(chroma_src, chroma_dest)
-            restored.append(f"  chroma_vault/ → {chroma_dest}")
-        except Exception as exc:
-            errors.append(f"chroma_vault: {exc}")
-    else:
-        restored.append("  chroma_vault/ (skipped: not in backup)")
+    # 2. The memory files and the memory records.
+    memory_restored, memory_errors = _restore_memory(src, paths.memory_dir, paths.memory_records_db)
+    restored += memory_restored
+    errors += memory_errors
 
     # 3. Config files (non-secret).
     for config_name in ("settings.toml", "device-permissions.og"):

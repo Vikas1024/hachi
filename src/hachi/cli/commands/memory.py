@@ -1,15 +1,36 @@
-"""Memory command group: inspect and manage the agent's long-term memory vault."""
+"""Memory command group: inspect and manage the agent's long-term memory.
+
+Each command opens the backend ``[memory]`` configures, as a session does: the
+``.og`` memory files on ``sqlite`` and ``fts5_only``.
+"""
 
 from __future__ import annotations
 
+import dataclasses
 import json
+from typing import TYPE_CHECKING
 
 import typer
 from rich.console import Console
 
+from hachi.core.errors import HachiError
+
+if TYPE_CHECKING:
+    from hachi.core.memory import MemoryProvider, Profile
+
 console = Console()
 
-memory_app = typer.Typer(help="Inspect the agent's long-term memory vault.")
+memory_app = typer.Typer(help="Inspect and manage the agent's long-term memory.")
+
+_PROFILES: dict[str, Profile] = {"user": "user", "agent": "agent"}
+
+
+def _open_memory() -> MemoryProvider:
+    """Open the configured memory backend (BB-152)."""
+    from hachi.core.config_loader import load_effective_config
+    from hachi.core.memory import open_memory
+
+    return open_memory(load_effective_config().memory)
 
 
 @memory_app.command("search")
@@ -20,18 +41,14 @@ def memory_search(
         False, "--profile", help="Search the user_profile collection instead of core memory."
     ),
     as_json: bool = typer.Option(False, "--json", help="Emit results as JSON."),
-):
-    """Semantic search over the long-term memory vault from the terminal.
+) -> None:
+    """Search long-term memory from the terminal.
 
-    Searches core_memory by default (what the agent has learned about the
-    workspace); --profile searches the bounded user_profile (identity/prefs)."""
-    from hachi.core.memory import MemoryVault
-
-    vault = MemoryVault()
-    if profile:
-        rows = vault.search_user_profile(query, top_k)
-    else:
-        rows = vault.semantic_search(query, top_k)
+    Searches the workspace facts by default (what the agent has learned about the
+    workspace); --profile searches the bounded user profile (identity/prefs).
+    """
+    memory = _open_memory()
+    rows = memory.search_profile(query, top_k) if profile else memory.search(query, top_k)
     scope = "user profile" if profile else "core memory"
 
     if as_json:
@@ -53,24 +70,15 @@ def memory_search(
 @memory_app.command("stats")
 def memory_stats(
     as_json: bool = typer.Option(False, "--json", help="Emit counts as JSON."),
-):
-    """Show how many facts are stored in each memory collection."""
-    from hachi.core.memory import MemoryVault
-
-    vault = MemoryVault()
-    stats = {
-        "core_memory": vault.collection.count(),
-        "user_profile": vault.user_collection.count(),
-        "agent_profile": vault.agent_profile.count(),
-        "delegation_log": vault.delegation_collection.count(),
-        "quarantine": vault.quarantine_collection.count(),
-    }
+) -> None:
+    """Show how many facts, profile entries, delegations, and blocked writes are stored."""
+    stats = dataclasses.asdict(_open_memory().count_memory())
 
     if as_json:
         print(json.dumps(stats, indent=2))
         return
 
-    console.print("[bold]Memory vault[/bold]")
+    console.print("[bold]Memory[/bold]")
     for name, count in stats.items():
         console.print(f"  {name:<16} [cyan]{count}[/cyan]")
 
@@ -94,7 +102,7 @@ def memory_add(
     ),
     as_json: bool = typer.Option(False, "--json", help="Emit result as JSON."),
 ) -> None:
-    """Add a fact directly to the long-term memory vault.
+    """Add a fact directly to long-term memory.
 
     Examples::
 
@@ -102,23 +110,21 @@ def memory_add(
         hachi memory add "User prefers dark mode." --to user
         hachi memory add "Always cite sources." --to agent --category directive
     """
-    from hachi.core.memory import MemoryVault
-
-    valid_collections = {"core", "user", "agent"}
-    if to not in valid_collections:
+    defaults = {"core": "workspace_state", "user": "preference", "agent": "directive"}
+    if to not in defaults:
         console.print(f"[red]Unknown collection:[/red] {to!r}. Choose core, user, or agent.")
         raise typer.Exit(1)
 
-    vault = MemoryVault()
-    if to == "core":
-        cat = category or "workspace_state"
-        fact_id = vault.upsert_fact(text, category=cat)
-    elif to == "user":
-        cat = category or "preference"
-        fact_id = vault.upsert_user_fact(text, category=cat)
-    else:  # agent
-        cat = category or "directive"
-        fact_id = vault.upsert_agent_fact(text, category=cat)
+    cat = category or defaults[to]
+    memory = _open_memory()
+    try:
+        if to == "core":
+            fact_id = memory.upsert(text, cat)
+        else:
+            fact_id = memory.save_profile_fact(_PROFILES[to], text, cat)
+    except (HachiError, OSError) as exc:
+        console.print(f"[red]Couldn't save the fact:[/red] {exc}")
+        raise typer.Exit(1) from exc
 
     if as_json:
         print(json.dumps({"id": fact_id, "collection": to, "category": cat}))
@@ -147,24 +153,19 @@ def memory_forget(
     ),
     as_json: bool = typer.Option(False, "--json", help="Emit result as JSON."),
 ) -> None:
-    """Delete a fact from the memory vault by its ID.
+    """Delete a fact from long-term memory by its ID.
 
     Run `hachi memory search <query>` to find the ID shown on each result.
     """
-    from hachi.core.memory import MemoryVault
-
-    valid_collections = {"core", "user", "agent"}
-    if from_ not in valid_collections:
+    if from_ not in {"core", *_PROFILES}:
         console.print(f"[red]Unknown collection:[/red] {from_!r}. Choose core, user, or agent.")
         raise typer.Exit(1)
 
-    vault = MemoryVault()
+    memory = _open_memory()
     if from_ == "core":
-        ok = vault.delete_fact(fact_id)
-    elif from_ == "user":
-        ok = vault.delete_user_fact(fact_id)
-    else:  # agent
-        ok = vault.delete_agent_fact(fact_id)
+        ok = memory.delete(fact_id)
+    else:
+        ok = memory.delete_profile_fact(_PROFILES[from_], fact_id)
 
     if as_json:
         print(json.dumps({"deleted": ok, "id": fact_id, "collection": from_}))
@@ -189,7 +190,7 @@ def memory_import(
     no_memory: bool = typer.Option(
         False,
         "--no-memory",
-        help="Skip writing summary facts to MemoryVault (sessions are still imported).",
+        help="Skip writing summary facts to long-term memory (sessions are still imported).",
     ),
     dry_run: bool = typer.Option(
         False,
@@ -209,10 +210,10 @@ def memory_import(
 
     Each conversation becomes a searchable session (visible in `hachi session list`)
     and a summary fact in long-term memory for semantic retrieval.
-    """
+    """  # noqa: D301 (Click reads the backspace line as: keep the next lines as written)
     from pathlib import Path
 
-    from hachi.core.memory import ImportResult, MemoryVault, ingest, parse_file
+    from hachi.core.memory import ImportResult, ingest, parse_file
     from hachi.core.session_store import SessionStore
 
     path = Path(file)
@@ -257,9 +258,9 @@ def memory_import(
         return
 
     store = SessionStore()
-    vault = None if no_memory else MemoryVault()
+    memory = None if no_memory else _open_memory()
     try:
-        result = ingest(conversations, store, vault, model_label=f"import:{detected_format}")
+        result = ingest(conversations, store, memory, model_label=f"import:{detected_format}")
     finally:
         store.shutdown()
 
@@ -286,60 +287,3 @@ def memory_import(
         f"  Memory:  {result.memory_facts_added} fact(s) added\n"
         f"  Skipped: {result.skipped} empty conversation(s)"
     )
-
-
-@memory_app.command("migrate-files")
-def memory_migrate_files(
-    dry_run: bool = typer.Option(
-        False, "--dry-run", help="Show what would be written without writing."
-    ),
-    as_json: bool = typer.Option(False, "--json", help="Emit result as JSON."),
-) -> None:
-    """Migrate Chroma collections to .og files, which then become the primary store.
-
-    Reads all five Chroma collections and writes them as ``::node`` blocks into
-    ``memory/`` .og files.  Existing nodes are skipped (additive only).
-
-    After running, set ``memory.backend = "fts5_only"`` in your config to
-    switch to the file-only path and stop using Chroma.
-    """
-    from hachi.core.memory import MemoryVault, chroma_to_files
-    from hachi.core.paths import get_hachi_paths
-
-    paths = get_hachi_paths()
-    try:
-        vault = MemoryVault(brain_dir=str(paths.data_dir))
-    except Exception as exc:
-        console.print(f"[red]Could not open Chroma vault: {exc}[/red]")
-        raise typer.Exit(1) from exc
-
-    result = chroma_to_files(vault, memory_dir=paths.memory_dir, dry_run=dry_run)
-    vault.close()
-
-    if as_json:
-        print(
-            json.dumps(
-                {
-                    "exported": result.exported,
-                    "skipped_existing": result.skipped_existing,
-                    "errors": result.errors,
-                    "output_files": result.output_files,
-                    "dry_run": dry_run,
-                }
-            )
-        )
-        return
-
-    prefix = "[dim](dry run)[/dim] " if dry_run else ""
-    console.print(
-        f"{prefix}[green]Migration complete[/green]\n"
-        f"  Exported:  {result.exported} fact(s)\n"
-        f"  Skipped:   {result.skipped_existing} already in files\n"
-        f"  Errors:    {result.errors}\n"
-        f"  Files:     {', '.join(result.output_files) or 'none'}"
-    )
-    if not dry_run and result.exported > 0:
-        console.print(
-            '\n[dim]Tip: set [bold]memory.backend = "fts5_only"[/bold] in your config '
-            "to activate the file-canonical path (no Chroma required).[/dim]"
-        )

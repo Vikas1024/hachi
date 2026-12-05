@@ -38,12 +38,9 @@ from hachi.core.llm import BaseLLMClient, Message, UnconfiguredLLMClient, create
 from hachi.core.loop import ExecutionLoop, ToolRegistry
 from hachi.core.mcp_client import MCPManager, MCPServerConfig
 from hachi.core.memory import (
-    ChromaMemoryProvider,
     MemoryManager,
     MemoryProvider,
-    MemoryVault,
     add_episodes,
-    resolve_provider,
     save_session_episode,
 )
 from hachi.core.obs.trace import TraceContext
@@ -531,8 +528,7 @@ class AgentSession:
       task, extracting facts in the background without tool calls.
     """
 
-    # The memory backend: it searches when there is no vault, and builds each turn's
-    # long-term memory block on every backend (#292).
+    # The memory backend: it searches, and builds each turn's long-term memory block.
     _memory_provider: MemoryProvider | None = None
 
     def __init__(
@@ -555,7 +551,6 @@ class AgentSession:
         self.mcp_manager = mcp_manager
         self.permission_gate = permission_gate
         self.model_name = model_name
-        self.vault = None
         self._original_system_prompt = loop.base_system_prompt
         self._event_emitter = event_emitter or (lambda *_a, **_kw: None)
         self._read_models = read_models or RuntimeReadModelStore()
@@ -627,12 +622,8 @@ class AgentSession:
     def _emit_event(self, event_name: str, payload: dict[str, Any] | None = None) -> None:
         self._event_emitter(event_name, payload or {})
 
-    def set_vault(self, vault: MemoryVault):
-        self.vault = vault
-        self._memory_provider = ChromaMemoryProvider(vault=vault) if vault is not None else None
-
     def set_memory_provider(self, provider: MemoryProvider | None) -> None:
-        """Use *provider* for recall without a vault and for each turn's memory block."""
+        """Use *provider* for recall and for each turn's memory block."""
         self._memory_provider = provider
 
     def reload_search_provider(self) -> bool:
@@ -847,13 +838,11 @@ class AgentSession:
 
     @property
     def memory_provider(self) -> MemoryProvider | None:
-        """The session's memory backend, which the gateway uses when there is no vault."""
+        """The session's memory backend, which the gateway uses too."""
         return self._memory_provider
 
     def search_memory(self, query: str, top_k: int) -> list[dict[str, Any]]:
-        """Search the vault, or the keyword-only provider when there is no vault (BB-138)."""
-        if self.vault:
-            return self.vault.semantic_search(query, top_k=top_k)
+        """Search the session's memory provider (BB-138)."""
         if self._memory_provider is not None:
             return self._memory_provider.search(query, top_k=top_k)
         return []
@@ -1066,27 +1055,19 @@ class AgentSession:
     def query_subagent_reports(
         self, query: str = "recent delegation", top_k: int = 10
     ) -> tuple[SubAgentReportSnapshot, ...]:
-        """Sub-agent execution reports from memory vault plus recent runtime events."""
+        """Sub-agent execution reports from the delegation log plus recent runtime events."""
         runtime_reports = list(self._read_models.subagent_reports(limit=top_k))
-        if not self.vault:
+        if self._memory_provider is None:
             return tuple(runtime_reports)
 
-        try:
-            vault_rows = self.vault.search_delegations(query=query, top_k=top_k)
-        except RuntimeError:
-            # Vault closed (e.g. a process-teardown race): degrade to runtime-only
-            # reports instead of surfacing a 500. The shared-vault lifecycle fix makes
-            # this rare, but the endpoint must never crash on a closed vault.
-            logger.warning("query_subagent_reports: vault closed; returning runtime reports only")
-            return tuple(runtime_reports)
-        for row in vault_rows:
+        for delegation in self._memory_provider.search_delegations(query, top_k):
             runtime_reports.append(
                 SubAgentReportSnapshot(
-                    role=row.get("role", "unknown"),
-                    status=row.get("status", "unknown"),
-                    duration_seconds=float(row.get("duration") or 0.0),
-                    iterations=int(row.get("iterations") or 0),
-                    summary=row.get("content", ""),
+                    role=delegation.role,
+                    status=delegation.status,
+                    duration_seconds=delegation.duration_seconds,
+                    iterations=delegation.iterations,
+                    summary=delegation.text,
                 )
             )
 
@@ -1110,8 +1091,7 @@ class AgentSession:
         """Return grouped memory facts, blocked items, and proposed changes for the web UI.
 
         The session's memory provider lists the facts about the user, about Hachi,
-        and about the workspace, and the writes the memory guard blocked, from the
-        vault or from the memory files.
+        and about the workspace, and the writes the memory guard blocked.
 
         Returns:
             Dict with keys ``groups`` (list of fact groups), ``blocked`` (list of quarantined
@@ -1151,8 +1131,8 @@ class AgentSession:
         """Build the memory snapshot used for the current chat turn.
 
         Called at the start of each chat() call. The session's memory provider builds
-        the user profile, the agent's directives, and the newest facts, from the vault
-        or the memory files, so explicit memory saves show on the very next turn.
+        the user profile, the agent's directives, and the newest facts, from the memory
+        files, so explicit memory saves show on the very next turn.
 
         Returns:
             A formatted string block, or an empty string when memory holds none of them.
@@ -1185,7 +1165,7 @@ class AgentSession:
             continue
 
     def _run_prefetch_job(self, query: str, turn_id: str = "compat") -> list[dict]:
-        """Execute vault recall (semantic + episodic) and store the result keyed by *turn_id*.
+        """Execute memory recall (facts + episodes) and store the result keyed by *turn_id*.
 
         Episodic recall runs here so it does not block the inline turn path on
         turns 2+.  Trade-off: episodic results use the *previous* turn's query,
@@ -1193,13 +1173,13 @@ class AgentSession:
         in docs/DECISIONS.md).
         """
         results: list[dict] = []
-        if self.vault or self._memory_provider is not None:
+        if self._memory_provider is not None:
             try:
                 results = self.search_memory(query, top_k=5)
             except Exception:
                 # Log prefetch recall failures instead of swallowing them.
                 logger.warning(
-                    "_run_prefetch_job: vault semantic_search failed for query %r",
+                    "_run_prefetch_job: memory search failed for query %r",
                     query[:80],
                     exc_info=True,
                 )
@@ -1404,9 +1384,8 @@ class AgentSession:
             # unplumbed, which is safe only under one-operator-per-install (see "Document the
             # single-tenant constraint" in docs/DECISIONS.md). Before supporting a 2nd
             # principal/tenant, plumb the authenticated principal → account_id into BOTH
-            # MemoryVault construction AND the ProcessSharedServices fingerprint (see the
-            # account namespacing notes in the src/hachi/core/memory/_vault.py docstring and
-            # SECURITY.md "Trust model").
+            # the memory paths AND the ProcessSharedServices fingerprint (see SECURITY.md
+            # "Trust model").
             principal="session",
             surface=surface,
         )
@@ -1565,14 +1544,14 @@ class AgentSession:
         #    Prefetch includes both semantic + episodic recall so the turn path
         #    is non-blocking on turns 2+.  Turn 1 falls back to inline for both.
         recalled = self._pop_prefetch()
-        if not recalled and (self.vault or self._memory_provider is not None):
+        if not recalled and self._memory_provider is not None:
             # Turn 1 (no prefetch available yet): run semantic + episodic inline.
             try:
                 recalled = self.search_memory(user_input, top_k=5)
             except Exception:
                 # Log synchronous recall failures instead of swallowing them.
                 logger.warning(
-                    "_chat_impl_inner: synchronous vault recall failed for turn %s",
+                    "_chat_impl_inner: synchronous memory recall failed for turn %s",
                     turn_id,
                     exc_info=True,
                 )
@@ -1760,20 +1739,6 @@ class AgentSession:
         else:
             self._drain_job_queue()
 
-        # With a vault, a short episode node also goes to the journal; without one,
-        # the memory provider saves the session's episode there below.
-        if self._session_id and self.memory and self.vault:
-            try:
-                _last = self.memory.history[-3:] if self.memory.history else []
-                _summary = (
-                    " ".join(m.content[:80] for m in _last if isinstance(m.content, str))
-                    or "session closed"
-                )
-                self.memory.write_episode(self._session_id, _summary)
-            except Exception:
-                # Log episode write failures instead of swallowing them.
-                logger.warning("shutdown: failed to write episode node", exc_info=True)
-
         # The memory provider keeps a digest of the session's turns for later sessions.
         if self._session_id and self._session_store and self._memory_provider is not None:
             try:
@@ -1829,29 +1794,6 @@ class AgentSession:
             except Exception:
                 # Log browser shutdown failures instead of swallowing them.
                 logger.warning("shutdown: failed to close browser controller", exc_info=True)
-
-        # Explicit Chroma close so WAL is flushed before process exits.
-        # The vault is normally a PROCESS-SHARED singleton
-        # (ProcessSharedServices) reused by every session. An individual session
-        # MUST NOT close it on its own shutdown (session delete or config-driven
-        # _reload_agents): sibling/replacement sessions reuse the same instance
-        # and would then raise "MemoryVault is closed". Shared vaults are closed
-        # exactly once at process exit by ProcessSharedServices.shutdown_all()
-        # (atexit). Only a session-OWNED (non-shared) vault is closed here.
-        if (
-            self.memory
-            and hasattr(self.memory, "vault")
-            and self.memory.vault is not None
-            and not getattr(self.memory.vault, "is_shared", False)
-        ):
-            try:
-                self.memory.vault.close()
-            except Exception:
-                # Log Chroma close failures instead of swallowing them (WAL may not be flushed).
-                logger.warning(
-                    "shutdown: failed to close memory vault (WAL may not be flushed)",
-                    exc_info=True,
-                )
 
         self.integrations.shutdown()
         self._emit_event(MCP_SHUTDOWN, {"server_count": self.mcp_manager.server_count})
@@ -2937,7 +2879,7 @@ def boot_agent(
         },
     )
 
-    # 7. Initialize the Memory Manager (before the Vault, so the Vault can bind to it)
+    # 7. Initialize the Memory Manager.
     # Pass the shared LLM client so background memory ops (fact extraction,
     # sliding-window summary) reuse the already-open HTTP/TLS connection pool
     # instead of constructing a new AnthropicClient on every background job.
@@ -2965,98 +2907,21 @@ def boot_agent(
     # Initialize Session Store (cross-session persistence)
     session_store = SessionStore()
 
-    # Initialize and register the Long-Term Memory Vault (backend-selectable).
-    # backend="chroma" (default): ChromaDB persistent vault, full semantic tools.
-    # backend="in_memory": lightweight in-process store, no ChromaDB required;
-    #   semantic memory tools degrade gracefully (return an informational message).
+    # Long-term memory (backend-selectable): backend="sqlite" (default) or "fts5_only"
+    # keep it in the .og memory files; backend="in_memory" keeps it in the process.
     from hachi.core.settings import MemorySettings
 
     _raw_memory = config.get("memory", {})
     _memory_settings = MemorySettings.model_validate(_raw_memory)
 
-    # Reuse the shared vault when already initialized, so each session doesn't open
-    # its own Chroma PersistentClient (that could reach 100 clients per process).
-    if _shared.vault is not None:
-        vault: MemoryVault | None = _shared.vault
-        _provider = ChromaMemoryProvider(vault=vault)
-    else:
-        _provider = resolve_provider(_memory_settings)
-        # Pass the recall-distance threshold and core-memory cap from the
-        # [memory] config into the ChromaDB vault so settings.toml actually controls
-        # retrieval behavior. Non-Chroma backends keep the plain initialize() signature.
-        if isinstance(_provider, ChromaMemoryProvider):
-            _provider.initialize(
-                brain_dir=str(get_hachi_paths().data_dir),
-                recall_distance_max=_memory_settings.recall_distance_max,
-                core_memory_max_entries=_memory_settings.core_memory_max_entries,
-                decay_half_life_days=_memory_settings.decay_half_life_days,
-            )
-        else:
-            _provider.initialize(brain_dir=str(get_hachi_paths().data_dir))
-        vault = _provider.vault if isinstance(_provider, ChromaMemoryProvider) else None
-    memory.set_vault(vault)
+    # Sessions share the process's memory-file provider, so each doesn't load its
+    # own embedding model.
+    _provider = _shared.session_memory(_memory_settings)
 
-    # The fts5_only backend forces graph=True (files are canonical; no Chroma needed)
-    from hachi.core.memory import FTS5MemoryProvider
-
-    _is_fts5_only = isinstance(_provider, FTS5MemoryProvider)
-    _use_graph = _memory_settings.graph or _is_fts5_only
-
-    # Attach the FTS5 graph index when memory.graph=true (or fts5_only backend).
-    # Reuse the shared graph_index when the process singleton already has one.
-    _graph_index = None
-    if _use_graph and (vault is not None or _is_fts5_only):
-        if _shared.graph_index is not None:
-            _graph_index = _shared.graph_index
-            # Attach to vault if not already attached (idempotent guard).
-            if vault is not None and getattr(vault, "_graph_index", None) is None:
-                vault.attach_graph_index(_graph_index)
-            if _is_fts5_only:
-                _provider.attach_graph_index(_graph_index)
-        else:
-            try:
-                from hachi.core.memory import MemoryIndex
-
-                _paths = get_hachi_paths()
-                _graph_index = MemoryIndex(
-                    memory_dir=_paths.memory_dir,
-                    db_path=_paths.memory_index_db,
-                )
-                _graph_index.refresh()
-                if vault is not None:
-                    vault.attach_graph_index(_graph_index)
-                if _is_fts5_only:
-                    _provider.attach_graph_index(_graph_index)
-                logger.info(
-                    "MemoryIndex: %d nodes indexed from %s",
-                    _graph_index.node_count,
-                    _paths.memory_dir,
-                )
-            except Exception:
-                logger.debug("MemoryIndex init failed; graph recall disabled", exc_info=True)
-
-    # MemoryWriter for the typed-node write path (always on when graph flag set).
-    # Reuse the shared memory_writer when available.
-    if _use_graph:
-        if _shared.memory_writer is not None:
-            memory.set_memory_writer(_shared.memory_writer)
-            if _is_fts5_only:
-                _provider.attach_memory_writer(_shared.memory_writer)
-        else:
-            try:
-                from hachi.core.memory import MemoryWriter
-
-                _paths = get_hachi_paths()
-                _memory_writer = MemoryWriter(
-                    memory_dir=_paths.memory_dir,
-                    graph_index=_graph_index,
-                )
-                memory.set_memory_writer(_memory_writer)
-                if _is_fts5_only:
-                    _provider.attach_memory_writer(_memory_writer)
-                logger.info("MemoryWriter: M1 write path active (memory_dir=%s)", _paths.memory_dir)
-            except Exception:
-                logger.debug("MemoryWriter init failed; falling back to Chroma-only", exc_info=True)
+    # ProcessSharedServices built the keyword index and writer over the memory files
+    # and wired them to the provider; the session writes through them too.
+    if _shared.memory_writer is not None:
+        memory.set_memory_writer(_shared.memory_writer)
 
     # Universal REST adapter for .og-defined APIs; built here so the rest_apis spec
     # can close over it without a circular BootDeps reference.
@@ -3098,7 +2963,6 @@ def boot_agent(
             gate=runtime_gate,
             skill_engine=skill_engine,
             checkpoint_manager=checkpoint_manager,
-            vault=vault,
             job_queue=job_queue,
             session_store=session_store,
             integrations=integrations,
@@ -3114,7 +2978,7 @@ def boot_agent(
             router=_model_router,
             provider_registry=_provider_registry,
             session_llm=client,
-            memory_provider=_provider if _is_fts5_only else None,
+            memory_provider=_provider,
         )
 
     TOOL_SPECS: list[ToolSpec] = [
@@ -3191,7 +3055,7 @@ def boot_agent(
         ),
         ToolSpec(
             # File / attachment platform.
-            # attach_file, list_attachments, read_attachment, search_attachments.
+            # attach_file, list_attachments, read_attachment.
             # Permission-gated like os_tools; extraction runs as durable job handler.
             name="files",
             register_fn=lambda d: register_file_tools(d.tool_registry, d.gate),
@@ -3253,7 +3117,7 @@ def boot_agent(
                 d.tool_registry,
                 d.gate,
                 d.relay_event,
-                d.vault,
+                d.memory_provider,
                 job_queue=d.job_queue,
                 sub_agent_llm=d.sub_agent_llm,
                 cost_tracker=d.cost_tracker,
@@ -3414,7 +3278,6 @@ def boot_agent(
         read_models=read_models,
         job_queue=job_queue,
     )
-    session.set_vault(vault)
     session.set_session_store(session_store, model=model_name)
     # Propagate the daily cap to the session so _daily_cap_exceeded() can enforce it.
     if max_daily_cost_usd:
@@ -3464,6 +3327,8 @@ def boot_agent(
     # machinery (the WaitConditionRegistry + restart recovery + timeout sweep)
     # stays gated behind [jobs] durable_handlers=true.
     # ------------------------------------------------------------------
+    from functools import partial
+
     from hachi.core.runtime.job_handlers import (
         handle_auto_extract,
         handle_extract_fact,
@@ -3475,7 +3340,8 @@ def boot_agent(
     _job_registry.register("extract_fact", handle_extract_fact)
     _job_registry.register("generate_title", handle_generate_title)
     _job_registry.register("resume_run", handle_resume_run)
-    _job_registry.register("auto_extract", handle_auto_extract)
+    # The handler announces each extraction on this session's bus (BB-158).
+    _job_registry.register("auto_extract", partial(handle_auto_extract, event_bus=_event_bus))
 
     if _jobs_cfg.durable_handlers:
         from hachi.core.runtime.waits import get_wait_registry
@@ -3530,6 +3396,7 @@ def boot_agent(
                     event_payload=event.payload,
                     event_timestamp=event.timestamp,
                     event_sequence=0,
+                    event_bus=_event_bus,
                 )
 
             _event_bus.subscribe(

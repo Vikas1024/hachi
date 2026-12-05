@@ -48,16 +48,6 @@ dependencies = [
     "uvicorn[standard]>=0.48.0",
     "anthropic>=0.105.2",
     "httpx>=0.28.0",
-    # CVE-2026-45829: pin to >=1.5.9 (latest available; no patched release yet).
-    # 1.5.9 is the newest release on PyPI and carries four unpatched advisories:
-    # CVE-2026-45829 (critical), CVE-2026-45833 (critical), CVE-2026-45830 (high),
-    # and CVE-2026-45831 (high). That is why chromadb is a candidate for moving to
-    # an optional extra instead of a further bump (see SECURITY.md).
-    #
-    # aiohttp is transitive (chromadb -> kubernetes, which allows <4.0.0), so it is
-    # held at >=3.14.5 by uv.lock only. Hachi never imports aiohttp; if chromadb moves
-    # to an optional extra, this constraint moves with it.
-    "chromadb>=1.5.9",
     "platformdirs>=4.3.0",
     "keyring>=25.5.0",
     # The floor was 48.0.1 while the lock resolved 49.0.0, so the declared metadata
@@ -90,9 +80,24 @@ dev = [
     "deptry>=0.20.0",
     "vulture>=2.11",
     "pre-commit>=4.0",
+    "pytest-cov>=6.0",
+    # The tests cover the chroma memory backend, so development installs include it.
+    "hachi-og[memory]",
 ]
+# Semantic memory (ADR-0009): the chroma backend, and the sqlite backend, which stores
+# vectors with sqlite-vec and embeds text with all-MiniLM-L6-v2 on ONNX Runtime.
+# Without this extra, both backends fall back to keyword search over the .og memory files.
+# chromadb 1.5.9 is the newest release and carries four unpatched advisories:
+# CVE-2026-45829 (critical), CVE-2026-45833 (critical), CVE-2026-45830 (high), and
+# CVE-2026-45831 (high), all in its HTTP server, which Hachi doesn't run (SECURITY.md).
+# aiohttp comes in through chromadb -> kubernetes and is held at >=3.14.5 by uv.lock;
+# Hachi never imports it.
 memory = [
     "chromadb>=1.5.9",
+    "numpy>=1.26",
+    "onnxruntime>=1.20",
+    "sqlite-vec>=0.1.6",
+    "tokenizers>=0.20",
 ]
 local-models = [
     "httpx>=0.28.0",
@@ -152,17 +157,21 @@ target-version = "py311"
 select = ["E", "F", "I", "W", "B", "UP"] # flake8, isort, warnings, bugbear, pyupgrade
 ignore = []
 
-# Complexity thresholds for the advisory oversized-function check.
-# These PLR rules are deliberately not in `select` above, so the blocking `ruff check`
-# stays green. scripts/preflight.py runs them as a separate non-blocking step
-# (`ruff check --select PLR0911,PLR0912,PLR0913,PLR0915 --statistics`) to show the
-# trend in oversized functions without gating on ~178 existing violations. Thresholds
-# sit above ruff's strict defaults so only real outliers are counted.
-[tool.ruff.lint.pylint]
-max-args = 8         # default 5
-max-branches = 15    # default 12
-max-returns = 8      # default 6
-max-statements = 60  # default 50
+# The settings below apply to rule groups that aren't in `select` above.
+# scripts/check_standard.py runs those groups on each change and fails when a change adds
+# findings (docs/engineering/python.md). Size and complexity rules use ruff's defaults.
+[tool.ruff.lint.per-file-ignores]
+# The CLI and TUI print, and Typer declares flags as boolean parameters.
+"src/hachi/cli/**" = ["FBT", "T20", "TC"]
+"src/hachi/tui/**" = ["T20"]
+# FastAPI reads route annotations at runtime, so their imports can't move under TYPE_CHECKING.
+"src/hachi/gateway/**" = ["TC"]
+
+[tool.ruff.lint.flake8-tidy-imports]
+ban-relative-imports = "all"
+
+[tool.ruff.lint.flake8-type-checking]
+runtime-evaluated-base-classes = ["pydantic.BaseModel"]
 
 [tool.mypy]
 python_version = "3.11"
@@ -175,7 +184,18 @@ pythonpath = ["src", "."]
 norecursedirs = ["tokoboros", "*.egg", ".git", ".venv", "node_modules", "build", "dist"]
 # --dist=loadfile keeps all tests from the same file on the same worker, preventing
 # module-level singleton / patch.dict conflicts. Pass -n <N> or -n auto on the CLI.
-addopts = "--dist=loadfile"
+# --import-mode=importlib lets test files in different folders share a name, which the
+# tests/unit layout mirroring src/hachi needs (docs/engineering/testing.md).
+addopts = "--dist=loadfile --import-mode=importlib"
+
+# Coverage for `pytest --cov`, which CI and scripts/preflight.py run. The floor only goes
+# up: when a change raises the total by a point or more, raise fail_under with it.
+[tool.coverage.run]
+source = ["hachi"]
+
+[tool.coverage.report]
+fail_under = 77.0
+precision = 1
 
 [tool.hatch.build]
 # Keep agent/tool scratch out of published artifacts. `.anvaya/` is the scratch
@@ -279,6 +299,17 @@ ignore_imports = [
     "hachi.core.runtime.job_handlers -> hachi.gateway.orchestrator",
     "hachi.core.runtime.resume -> hachi.gateway.shared_services",
     "hachi.tools.config_tools -> hachi.gateway.workspace",
+]
+
+[[tool.importlinter.contracts]]
+name = "code outside hachi.core.memory imports only its public names (#255)"
+type = "protected"
+protected_modules = ["hachi.core.memory.*"]
+allowed_importers = ["hachi.core.memory"]
+ignore_imports = [
+    # SEAM: the extraction job builds the same LLM client the vault uses. Burn down by
+    # giving that client a public home outside the vault.
+    "hachi.core.runtime.job_handlers -> hachi.core.memory._vault",
 ]
 
 # ---------------------------------------------------------------------------

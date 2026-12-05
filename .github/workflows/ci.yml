@@ -7,24 +7,69 @@ on:
   pull_request:
 
 jobs:
-  # ---------------------------------------------------------------------------
-  # The `test` job (pytest on 3 OSes) and the `benchmark` job were removed on
-  # 2026-11-23 by maintainer decision, to stop the runs. Both were green at the time
-  # (branch fix/ci-unbreak-gate passed 10/10 checks).
-  #
-  # Both checks still exist:
-  #   * The jobs can be restored from git history. docs/DECISIONS.md names the
-  #     removal commit under "CI test matrix + benchmark deferred / removed".
-  #   * Both run locally: `uv run python scripts/preflight.py` (pytest and the
-  #     benchmark, full mode) and `uv run pytest -q`.
-  #   * `main`'s required status checks no longer list them, so no PR waits on a
-  #     check that never reports.
-  #
-  # As a result, CI no longer runs the test suite. CI was the only place the
-  # keyless-boot bug (BB-96) was caught, because CI has no provider key and a
-  # developer machine usually does. That kind of bug can now land unnoticed, so run
-  # `uv run pytest -q` before every push.
-  # ---------------------------------------------------------------------------
+  # The full Python suite on Linux, with the coverage floor from pyproject.toml.
+  # CI has no model provider key, so it catches bugs that a developer machine with a
+  # key hides, such as the keyless-boot bug (BB-96). macOS and Windows run the suite
+  # locally through scripts/preflight.py. The benchmark job removed on 2026-11-23
+  # stays removed; preflight runs the benchmark as an advisory step.
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+
+      - name: Sync dependencies
+        run: uv sync --extra dev
+
+      - name: Run tests with coverage
+        run: uv run pytest -q --cov --cov-report=term:skip-covered
+
+  # The sqlite memory backend loads sqlite-vec as a SQLite extension, which some Python
+  # builds don't allow (ADR-0009). The python.org build for macOS is one, so this job
+  # uses the Python that uv installs, checks that it loads extensions, and runs the
+  # backend's tests on each platform Hachi supports, including the one that downloads
+  # the embedding models and compares their vectors.
+  sqlite-vec:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      UV_PYTHON_PREFERENCE: only-managed
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+
+      - name: Install Python 3.11 with uv
+        run: uv python install 3.11
+
+      - name: Sync dependencies
+        run: uv sync --extra dev --python 3.11
+
+      - name: Check that SQLite can load extensions
+        run: uv run python -c "import sqlite3; assert hasattr(sqlite3.Connection, 'enable_load_extension'), 'this Python cannot load SQLite extensions'"
+
+      - name: Run the sqlite memory backend tests
+        env:
+          HACHI_TEST_DOWNLOADS: "1"
+        run: >-
+          uv run python -m pytest -q
+          tests/unit/core/test_memory_vectors.py
+          tests/unit/core/test_memory_provider.py
+          tests/integration/test_sqlite_memory_session.py
+          tests/integration/test_minilm_matches_chromadb.py
 
   security:
     runs-on: ubuntu-latest
@@ -198,8 +243,8 @@ jobs:
         run: uv run vulture
         continue-on-error: true
 
-      - name: Complexity, PLR outliers (advisory)
-        run: uv run ruff check src --select PLR0911,PLR0912,PLR0913,PLR0915 --statistics
+      - name: Complexity totals (advisory)
+        run: uv run ruff check src --select C901,PLR0911,PLR0912,PLR0913,PLR0915 --statistics
         continue-on-error: true
 
       # Keeps the ADRs well-formed and indexed. Advisory; the baseline is clean.
@@ -208,11 +253,16 @@ jobs:
         continue-on-error: true
 
       # Docstring layout (Google style) in the files a pull request changes.
+      # On a pull request, HEAD is the merge commit and HEAD^1 is the base branch it
+      # merges into, so the diff is exactly the pull request's change.
       - name: Docstrings in changed files
         if: github.event_name == 'pull_request'
-        run: uv run python scripts/check_docstrings.py --base "$BASE_SHA"
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: uv run python scripts/check_docstrings.py --base HEAD^1
+
+      # The code standard's ratchet in the files a pull request changes (docs/engineering).
+      - name: Code standard in changed files
+        if: github.event_name == 'pull_request'
+        run: uv run python scripts/check_standard.py --base HEAD^1 --part python
 
       # Writing style (docs/style-guide.md), the same check pre-commit runs.
       - name: Writing style
@@ -267,6 +317,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -298,6 +350,18 @@ jobs:
 
       - name: Frontend typecheck
         run: npm run --prefix frontend typecheck
+
+      - name: Frontend tests (Vitest)
+        run: npm run --prefix frontend test
+
+      - name: Frontend format (Biome)
+        run: npm run --prefix frontend check:format
+
+      # The code standard's ratchet for frontend files: size, Biome lint findings, and
+      # formatting, compared with the base branch (HEAD^1 of the merge commit).
+      - name: Code standard in changed frontend files
+        if: github.event_name == 'pull_request'
+        run: uv run python scripts/check_standard.py --base HEAD^1 --part frontend
 
   docker-smoke:
     # Checks the Docker self-host recipe: the compose file must be valid and both images

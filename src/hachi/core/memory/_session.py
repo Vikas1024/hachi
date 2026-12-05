@@ -1,5 +1,4 @@
-"""
-Session Memory Manager
+"""The session memory manager.
 
 This module manages conversation history for Hachi.
 It keeps the context window from bloating during multi-task sessions through
@@ -37,7 +36,7 @@ from typing import TYPE_CHECKING, Any
 from hachi.core.llm import Message
 
 if TYPE_CHECKING:
-    from hachi.core.conversation_memory import IterationState
+    from hachi.core.memory._conversation import IterationState
 
 logger = logging.getLogger(__name__)
 
@@ -164,8 +163,10 @@ def _is_substantive_fact(fact: str) -> bool:
 
 
 def _record_extraction_spend(llm_client: Any, response: Any) -> None:
-    """Record a fact-extraction LLM call's spend into the durable daily ledger so
-    background extraction isn't invisible to /spend and the daily cap (BB-31)."""
+    """Record a fact-extraction LLM call's spend in the durable daily ledger.
+
+    Background extraction then counts toward /spend and the daily cap (BB-31).
+    """
     try:
         from hachi.core.cost import record_background_usage
 
@@ -229,7 +230,7 @@ def extract_facts(
 
     if memory_writer is not None:
         # ---- M1 typed path (mirrors _run_typed_extraction) ----
-        from hachi.core.memory_writer import MemoryNode, _slugify
+        from hachi.core.memory._writer import MemoryNode, _slugify
 
         # prose: off
         _EXTRACT_TOOL: dict[str, Any] = {
@@ -353,7 +354,7 @@ def extract_facts(
         logger.debug("extract_facts (typed): wrote %d nodes", written)
 
         # Parallel write to Chroma so existing semantic search continues to work
-        for node in nodes:
+        for node in nodes if vault is not None else []:
             try:
                 if node.role == "preference":
                     vault.upsert_user_fact(node.dense)
@@ -467,9 +468,7 @@ _MAX_ACTIVE_TOKENS: int = 24_000
 
 
 class TaskRecord:
-    """
-    Represents a single completed task in the session ledger.
-    """
+    """Represents a single completed task in the session ledger."""
 
     def __init__(self, skill_name: str, user_query: str, summary: str):
         self.skill_name = skill_name
@@ -481,8 +480,7 @@ class TaskRecord:
 
 
 class MemoryManager:
-    """
-    Production-grade session memory for the Hachi agent.
+    """Production-grade session memory for the Hachi agent.
 
     Responsibilities:
         - Maintain the active conversation history (messages sent to the LLM).
@@ -500,8 +498,7 @@ class MemoryManager:
         job_queue: Any | None = None,
         llm_client: Any | None = None,
     ):
-        """
-        Initialize the memory manager.
+        """Initialize the memory manager.
 
         Args:
             max_active_messages: Maximum number of raw messages before triggering
@@ -568,7 +565,7 @@ class MemoryManager:
         # are intentionally tiny (single list assignment or a short sentinel scan).
         self._history_lock: threading.Lock = threading.Lock()
 
-    def set_vault(self, vault):
+    def set_vault(self, vault) -> None:
         """Bind the Long-Term Memory Vault to the manager for auto-flushing."""
         self.vault = vault
 
@@ -593,7 +590,9 @@ class MemoryManager:
             user_content: The user's message text for this turn.
             assistant_content: The assistant's final response text.
         """
-        if not self.vault:
+        # Without a vault (the keyword-only backend), typed extraction still writes
+        # the .og memory files through the MemoryWriter (BB-138).
+        if not self.vault and not self._memory_writer:
             return
 
         # Skip trivially short exchanges
@@ -722,7 +721,7 @@ class MemoryManager:
         """The full session task ledger (lightweight, never flushed)."""
         return self._task_ledger
 
-    def add_message(self, message: Message):
+    def add_message(self, message: Message) -> None:
         """Append a message to the active history.
 
         If the user sends a new message, capture it as the latest query.
@@ -754,9 +753,9 @@ class MemoryManager:
         if len(self._history) > self._max_active_messages:
             self._sliding_window_compact()
 
-    def signal_skill_switch(self, new_skill_name: str):
-        """
-        Called when the agent loads a new .og skill via the load_skill tool.
+    def signal_skill_switch(self, new_skill_name: str) -> None:
+        """Called when the agent loads a new .og skill via the load_skill tool.
+
         Does NOT compact immediately; it sets a pending flag instead.
         Compaction is deferred to apply_pending_compaction() which runs
         between turns, ensuring tool_use/tool_result pairs stay intact.
@@ -771,9 +770,10 @@ class MemoryManager:
         self._active_skill = new_skill_name
 
     def apply_pending_compaction(self) -> bool:
-        """
-        Execute any deferred compaction. Must be called BETWEEN turns
-        (after tool_results are safely in history, before the next LLM call).
+        """Execute any deferred compaction.
+
+        Must be called BETWEEN turns (after tool_results are safely in history,
+        before the next LLM call).
 
         Returns:
             True if compaction was performed, False otherwise.
@@ -833,8 +833,8 @@ class MemoryManager:
         return True
 
     def _find_safe_compact_boundary(self) -> int:
-        """
-        Find the safe boundary index for compaction.
+        """Find the safe boundary index for compaction.
+
         We look backwards from the end to find the start of the most recent
         complete turn (user message that isn't a tool_result).
         This ensures we never split a tool_use/tool_result pair.
@@ -857,9 +857,9 @@ class MemoryManager:
     def _skill_start_index(self, value: int):
         self._skill_start_idx = value
 
-    def complete_current_task(self, result_summary: str):
-        """
-        Mark the current skill execution as complete and log it to the ledger.
+    def complete_current_task(self, result_summary: str) -> None:
+        """Mark the current skill execution as complete and log it to the ledger.
+
         Called when the agent finishes a task and produces a final response.
 
         Args:
@@ -874,8 +874,8 @@ class MemoryManager:
             self._task_ledger.append(record)
 
     def get_context_header(self) -> str:
-        """
-        Generate a compact context header summarizing all previously completed tasks.
+        """Generate a compact context header summarizing all previously completed tasks.
+
         This is prepended to the system prompt so the agent maintains continuity
         without carrying the full history of past tasks.
 
@@ -892,8 +892,8 @@ class MemoryManager:
         return "\n".join(lines)
 
     def estimate_token_count(self) -> int:
-        """
-        Rough estimate of current history token usage.
+        """Rough estimate of current history token usage.
+
         Uses the ~4 characters per token heuristic.
         """
         total_chars = 0
@@ -946,9 +946,9 @@ class MemoryManager:
                     cleared += 1
         return cleared
 
-    def reset(self):
-        """
-        Full reset of the memory manager. Clears history and ledger.
+    def reset(self) -> None:
+        """Full reset of the memory manager: clear the history and the ledger.
+
         Used when starting a completely new session.
         """
         self._history.clear()
@@ -970,10 +970,10 @@ class MemoryManager:
         turn-start already over budget.
 
         Returns:
-            An :class:`~hachi.core.conversation_memory.IterationState` snapshot
+            An :class:`~hachi.core.memory._conversation.IterationState` snapshot
             describing what housekeeping ran.
         """
-        from hachi.core.conversation_memory import IterationState
+        from hachi.core.memory._conversation import IterationState
 
         compacted = False
         old_skill = "unknown"
@@ -1271,8 +1271,7 @@ class MemoryManager:
                 )
 
     def _find_safe_sliding_boundary(self, candidate_cut: int) -> int:
-        """Return the latest cut index <= candidate_cut where no tool_use/tool_result
-        pair is split.
+        """Return the latest cut index <= candidate_cut that splits no tool_use/tool_result pair.
 
         A cut is unsafe when any message at index >= candidate_cut is a tool_result
         whose corresponding tool_use sits at index < candidate_cut (i.e., would be
@@ -1370,7 +1369,7 @@ class MemoryManager:
         """
         if self._llm_client is not None:
             return self._llm_client
-        from hachi.core.memory_vault import _get_llm_client
+        from hachi.core.memory._vault import _get_llm_client
 
         return _get_llm_client()
 

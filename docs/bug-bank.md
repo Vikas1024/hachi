@@ -469,13 +469,13 @@ If nothing locks the bug yet, write "none yet" and note that a regression test s
 - Symptom: Hachi's advertised feature, background fact extraction after every turn so the user never has to say "remember this", never wrote a single fact to the vault, for any user, in production.
   No error surfaced anywhere; the job queue reported every `extract_fact` job as COMPLETED.
 - Root cause: two independent, compounding bugs.
-  1. `build_job_context()`'s no-factory branch (the path every real production job takes, because `orchestrator.boot_agent` registers `handle_extract_fact` with no `_vault_factory` injected) did `from hachi.core.memory_vault import get_memory_vault`, a function that did not exist in `memory_vault.py` (only the `MemoryVault` class + module helpers were defined).
+  1. `build_job_context()`'s no-factory branch (the path every real production job takes, because `orchestrator.boot_agent` registers `handle_extract_fact` with no `_vault_factory` injected) did `from hachi.core.memory._vault import get_memory_vault`, a function that did not exist in `memory/_vault.py` (only the `MemoryVault` class + module helpers were defined).
      The resulting `ImportError` was swallowed by a bare `except Exception: logger.debug(...)`, so `ctx.vault` silently stayed `None` and `handle_extract_fact` returned `"skipped:no_vault"`, logged with a misleading "ChromaDB not configured?" message that pointed nowhere near the real cause.
-  2. `core/memory.py`'s `extract_facts()` additionally hardcoded a check for `os.environ["ANTHROPIC_API_KEY"]` even though it already receives a resolved, working `llm_client` argument from both callers (`handle_extract_fact` and `MemoryManager._run_fact_extraction`), each of which already gates on `client is None` before calling `extract_facts`.
+  2. `core/memory/_session.py`'s `extract_facts()` additionally hardcoded a check for `os.environ["ANTHROPIC_API_KEY"]` even though it already receives a resolved, working `llm_client` argument from both callers (`handle_extract_fact` and `MemoryManager._run_fact_extraction`), each of which already gates on `client is None` before calling `extract_facts`.
      This doubly killed auto-memory for any user on a non-Anthropic backend (Ollama/Groq/OpenRouter) even after fixing bug 1.
   3. The pre-existing test suite (`tests/test_durable_fact_extraction.py`) always injected `_vault_factory=lambda: vault`, so it never exercised the real, no-factory production code path.
      That is why this shipped silently.
-- Fix: added `get_memory_vault()` to `src/hachi/core/memory_vault.py`, a pure, paths-only constructor (`MemoryVault(brain_dir=str(get_hachi_paths().data_dir))`) with no import of `hachi.gateway` (the import-linter "engine must not import the gateway service" contract has no ignore entry for this module).
+- Fix: added `get_memory_vault()` to `src/hachi/core/memory/_vault.py`, a pure, paths-only constructor (`MemoryVault(brain_dir=str(get_hachi_paths().data_dir))`) with no import of `hachi.gateway` (the import-linter "engine must not import the gateway service" contract has no ignore entry for this module).
   Moved the process-shared-vault preference (reuse the live session's ChromaDB client instead of opening a second `PersistentClient`) into `build_job_context()`/`job_handlers.py` itself, which already has a frozen, allowed seam to `hachi.gateway.orchestrator`.
   It now tries `orchestrator._shared.vault` first and falls back to `get_memory_vault()`.
   Upgraded the swallowed-import log line from `logger.debug` to `logger.warning(..., exc_info=True)` so a future regression here is visible.
@@ -527,7 +527,7 @@ If nothing locks the bug yet, write "none yet" and note that a regression test s
 - Root cause: locking discipline was inconsistent, not absent.
   One compaction path (`_sliding_window_compact`) was correctly guarded, but a second, differently shaped read-modify-reassign of the same list (`apply_pending_compaction`) and the primary writer (`add_message`) were not, so the lock provided no real mutual exclusion for the actual race the audit describes.
   The `history` property also returned the live list object by reference rather than a point-in-time snapshot, so a caller (for example, `core/loop.py` building `gen_kwargs["messages"]` before a streaming LLM call) could be handed a reference that a background thread later reassigns or whose retained Message objects a background thread mutates in place.
-- Fix: `src/hachi/core/memory.py`:
+- Fix: `src/hachi/core/memory/_session.py`:
   - `add_message()` now appends under `with self._history_lock:`.
   - `apply_pending_compaction()` now performs the boundary lookup, the old-messages read, and the final reassignment as one atomic critical section under `with self._history_lock:`, matching `_sliding_window_compact`'s existing shape.
     The task-ledger append (which has its own append-only semantics and isn't part of the `_history` invariant) stays outside the lock to keep the held time minimal.
@@ -729,7 +729,7 @@ If nothing locks the bug yet, write "none yet" and note that a regression test s
   Every search path (`semantic_search`, `search_user_profile`, `search_delegations`, `search_episodic`) already redacts via `_redact_results()`, so the guard was applied inconsistently: content that reached storage by any route other than `_guarded_write` (for example, written before the guard existed, restored from a backup/import, or written via a path that bypassed `_guarded_write`) would be served unredacted whenever it was read back through one of these three accessors, even though the exact same content would have been screened had it come back through search.
 - Root cause: `get_user_snapshot`/`get_agent_snapshot`/`get_recent_facts` were written purely as ChromaDB `.get()` formatters (an earlier fix's unbiased recency accessor and the two persona/profile snapshot builders) with no awareness that `memory_guard.scan()` exists as a read-time safety net elsewhere in the file.
   The guard was treated as a write-time-only concern.
-- Fix: in `src/hachi/core/memory_vault.py`, added `_guard_filter_docs()`, a small helper that runs `guard_scan()` over a list of raw documents and drops any that fail, logging a `WARNING` per drop (mirrors the existing `_guarded_write` log format).
+- Fix: in `src/hachi/core/memory/_vault.py`, added `_guard_filter_docs()`, a small helper that runs `guard_scan()` over a list of raw documents and drops any that fail, logging a `WARNING` per drop (mirrors the existing `_guarded_write` log format).
   Wired into all three read paths: `get_recent_facts` (filters before the `[:limit]` slice so a dropped entry doesn't shrink the returned count below what was actually available), `get_user_snapshot` (inline per-doc check inside the `category` zip loop so doc/category pairing stays aligned, returns `""` if every doc was filtered), and `get_agent_snapshot` (same inline pattern inside its `zip(documents, metadatas, ids)` loop).
   Also toned down `src/hachi/core/memory_guard.py`'s module docstring, which previously read as if the scanner were a complete, obfuscation-resistant classifier.
   It now states that it is a small English-language regex heuristic, not resistant to non-English phrasing or homoglyphs beyond NFKC/base64, and one signal among several (per the audit finding's explicit note not to expand or rewrite the blocklist itself).
@@ -1742,6 +1742,119 @@ If nothing locks the bug yet, write "none yet" and note that a regression test s
   The queries sorted on the timestamp alone, the in-memory queue's stable sort kept equal items in insertion order, and cleanup removed only jobs strictly older than the cutoff.
 - Avoid: give every "newest first" sort a tie-breaker in insertion order (`rowid` in SQLite), and treat a cutoff as inclusive.
 - Locked by: `tests/test_interaction_log.py::test_get_interactions_newest_first_and_respects_limit`, `tests/test_p2_02_job_queue.py::test_get_recent_jobs_returns_most_recent_first`, `tests/test_p2_02_job_queue.py::test_cleanup_completed_removes_old_jobs`, `tests/test_job_dead_letter.py::test_no_handler_job_is_cleaned_up_by_cleanup`.
+
+### BB-129: The setup wizard's arrow-key menu never worked on Python 3.11
+
+- Symptom: on Python 3.11, `hachi quickstart` always showed the numbered prompt instead of the arrow-key menu, and the terminal stayed in cbreak mode afterward.
+  `tests/test_cli_wizard.py::test_arrow_menu_changes_terminal_mode_once_for_the_whole_menu` failed on Linux; it can't run on Windows, and CI ran no tests, so nothing reported it.
+- Root cause: `_menu_mode` in `src/hachi/cli/wizard.py` kept the return value of `tty.setcbreak` to restore the terminal, but `tty.setcbreak` returns the old settings only from Python 3.12 on.
+  On 3.11 it returns `None`, restoring raised `TypeError`, and the `except Exception` in `select_option` hid it by falling back to the numbered prompt.
+- Avoid: save terminal settings with `termios.tcgetattr` before changing them, and check the Python version that added a return value before relying on it.
+  A catch-all that falls back silently hides bugs like this one.
+- Locked by: `tests/test_cli_wizard.py::test_arrow_menu_changes_terminal_mode_once_for_the_whole_menu`, which runs on Linux in CI.
+
+### BB-130: QA report file names depended on the machine's timezone
+
+- Symptom: `generate_qa_report` named the same report `..._203015.html` on one machine and `..._150015.html` on another, for the same explicit `generated_at`.
+- Root cause: `qa/metrics/report.py` called `.astimezone()` with no argument on the timestamp before formatting it, which converts it to the machine's local timezone, even when the caller passed a time in a specific zone.
+- Avoid: format an aware timestamp in its own zone; convert to local time only when the value comes from `datetime.now()`.
+- Locked by: `tests/test_qa_report.py::test_report_contains_persisted_data_and_filename`.
+
+### BB-131: `hachi skill new` split the created path across lines
+
+- Symptom: in a narrow terminal, `hachi skill new --output <path>` printed `Created .../my_skill.o` and `g` on the next line, so the path couldn't be copied.
+- Root cause: Rich wraps printed text at the terminal width, including inside a file name.
+- Avoid: print paths and commands that people copy with `soft_wrap=True`, so Rich doesn't insert line breaks.
+- Locked by: `tests/test_p5_02_skill_new.py::test_skill_new_output_flag_respects_path`.
+
+### BB-132: Tests passed only on machines with an audio player or a keyring
+
+- Symptom: on a Linux CI runner, three `play_audio` tests failed with "No audio player available", and `test_keyring_delete_metadata_desync_is_self_healed` failed with `NoKeyringError`.
+  On a developer's Windows machine they passed, and the keyring test read the real Credential Manager.
+- Root cause: the audio tests injected a fake player, but `AudioPlayer.is_available` checks the host for a real player, as designed.
+  The keyring test stubbed `keyring.delete_password` but not `keyring.get_password`, which `KeyringSecretStore.delete` calls first.
+- Avoid: stub every call a test makes to the host (audio devices, the OS keyring), not only the one the test is about.
+- Locked by: the `host_has_player` fixture in `tests/test_play_audio.py`, and `tests/test_secret_store.py::test_keyring_delete_metadata_desync_is_self_healed`, both run on Linux in CI.
+
+### BB-133: Routing validation never reported a costly model override
+
+- Symptom: `validate_routing` never returned the BB-30 cost warning, even for a policy that sends every reasoning turn to a model 16 times the default's price.
+- Root cause: `src/hachi/core/routing/validate.py` called `policy.costly_capability_warnings()` without its required `registry` argument, and an `except Exception: pass` around the call swallowed the `TypeError` on every run.
+- Avoid: don't wrap a call in a catch-all to make it "advisory"; a wrong call then fails silently forever.
+  Let the callee handle the errors it expects.
+- Locked by: `tests/test_routing_cost_guard.py::test_validate_routing_reports_the_cost_warning`.
+
+### BB-134: The run wake endpoint called a job queue that doesn't exist
+
+- Symptom: every `POST /runs/{run_id}/wake` logged "failed to enqueue resume job" and then resumed the run inline; the durable path its docstring described never ran.
+- Root cause: the endpoint called `control_plane.job_queue.enqueue`, but `GatewayControlPlane` has no `job_queue`; each session's orchestrator owns its own queue.
+  The `AttributeError` landed in an `except Exception` that fell back to the inline resume.
+- Avoid: a fallback that runs on every call hides a broken primary path; log at error level or let it fail, so someone notices.
+  The endpoint now resumes inline directly, and #276 tracks durable dispatch.
+- Locked by: `tests/test_run_wake_endpoint.py::test_wake_resumes_the_run_without_a_job_queue_detour`.
+
+### BB-135: The strict mypy gate treated every hachi import as untyped
+
+- Symptom: the strict gate passed while gated files had real type errors across modules, including the two bugs in BB-133 and BB-134.
+- Root cause: `src/hachi` has no `__init__.py`, so mypy named the gated files `core.x` instead of `hachi.core.x`.
+  It couldn't resolve any `from hachi...` import, and `ignore_missing_imports` turned each one into `Any` without a warning.
+- Avoid: when a mypy gate passes surprisingly easily, check that it resolves the project's own imports (`mypy -v` shows the module names it found).
+  `mypy-strict-gate.ini` now sets `mypy_path` and `explicit_package_bases`.
+- Locked by: `tests/test_p1_14_mypy_gate.py::test_gate_resolves_hachi_imports`.
+
+### BB-136: Memory recall dropped nearly every relevant fact
+
+- Symptom: with the `memory` extra, a recall query returned at most one fact and often none.
+  On the memory recall benchmark, `chroma` had recall at 10 of 0.64 overall and 0.13 on paraphrased questions.
+- Root cause: `MemoryVault` drops results whose distance is above `memory.recall_distance_max` (0.85), a threshold written for cosine distance.
+  The collections are created without `hnsw:space`, so ChromaDB returns squared L2 distance, which is twice the cosine distance for the default model's unit-length vectors.
+  The filter was twice as strict as intended; a comment in `memory/_vault.py` said the space was cosine.
+- Avoid: when code compares a distance against a threshold, check the space the index actually uses, and convert in one place.
+  `src/hachi/core/vector_distance.py` converts ChromaDB distances to cosine distance before the threshold and recency decay see them.
+- Locked by: `tests/test_memory_recall_distance.py::test_paraphrased_question_recalls_its_fact_at_the_default_threshold`, and the numbers in `docs/reference/memory-benchmark.md`.
+
+### BB-137: Keyword memory search found nothing for natural questions
+
+- Symptom: without the `memory` extra, Hachi's keyword memory search returned nothing for questions such as "What editor does the user prefer?", though "Neovim theme" worked.
+  On the memory recall benchmark, `fts5_only` had recall of 0.00 for natural and paraphrased questions.
+- Root cause: `MemoryIndex.search` passed the query to FTS5 `MATCH` as plain words, which FTS5 joins with AND, so every word of the question, including "what" and "the", had to appear in one fact.
+- Avoid: build FTS5 queries explicitly; `_match_expression` in `src/hachi/core/memory/_index.py` drops common words and joins the rest with OR, so BM25 ranks facts by the words they share.
+- Locked by: `tests/test_p2_04_memory_index.py::test_natural_question_finds_the_fact_that_shares_its_words` and `test_query_of_only_common_words_finds_nothing`, and the numbers in `docs/reference/memory-benchmark.md`.
+
+### BB-138: The keyword-only memory backend neither saved nor recalled during a turn
+
+- Symptom: on the `fts5_only` backend, which every install without the `memory` extra uses since chromadb became optional, Hachi didn't remember anything from a conversation.
+  Facts already in the `.og` memory files didn't reach the turn's recall, the recall endpoint returned nothing, and `core_save_memory` and `core_search_memory` answered that long-term memory wasn't available.
+- Root cause: the engine reached memory only through the ChromaDB `MemoryVault`, and every path returned early when there was no vault: turn recall and its prefetch in `AgentSession`, `MemoryManager.sync_turn`, `handle_extract_fact`, and the memory tools.
+  The memory provider protocol was used only at boot, so the `FTS5MemoryProvider` that the fallback selected was never searched.
+  Background extraction jobs also wrote the `.og` files without refreshing the keyword index, so new facts weren't searchable until a restart.
+- Avoid: a fallback backend needs a test that saves and recalls through it end to end, not only a test that it's selected.
+  `AgentSession._search_memory` searches the provider when there is no vault, typed extraction writes the `.og` files without a vault and refreshes the shared keyword index, and `use_keyword_memory` in `src/hachi/tools/keyword_memory_tools.py` points the save and search tools at the provider.
+- Locked by: `tests/test_memory_without_vault.py`.
+
+### BB-139: The memory recall endpoint found nothing without a vault
+
+- Symptom: on the keyword-only backend, `GET /memory/recall`, and so the `/memory` command and the TUI's recall, returned no results even for facts the session recalled itself.
+- Root cause: `_InProcessGatewayRuntime.get_memory_recall` in `src/hachi/cli/main.py` returned an empty list when the session had no vault, instead of searching the memory files.
+  The fix for BB-138 covered the session's own recall paths but not this one.
+- Avoid: reach memory through the session (`AgentSession.search_memory`), not through `agent.vault`, so every caller gets the same fallback.
+- Locked by: `tests/integration/test_memory_api_without_vault.py::test_recall_endpoint_finds_a_fact_in_the_memory_files`.
+
+### BB-140: /remember said it saved a fact that it didn't
+
+- Symptom: on the keyword-only backend, `/remember` answered that Hachi would remember a fact while nothing was written.
+- Root cause: `add_memory_fact` returned an error dictionary when the session had no vault, and the `/remember` handler only treated an exception as a failure.
+  Underneath, `FTS5MemoryProvider.upsert` swallowed write errors and returned a fresh UUID, so even a failed write looked like a saved fact; a test asserted that fallback.
+- Avoid: a write reports failure as failure.
+  `FTS5MemoryProvider.upsert` now raises `MemoryUnavailableError` or the write's `OSError`, `save_fact` in `src/hachi/tools/keyword_memory_tools.py` turns that into an error result, and `remember_reply` in `src/hachi/gateway/slash_commands.py` reads it.
+- Locked by: `tests/integration/test_memory_api_without_vault.py::test_remember_saves_a_fact_that_recall_then_finds` and `test_remember_says_so_when_the_fact_was_not_saved`, and `tests/test_p4_06_m4_cutover.py::test_fts5_provider_upsert_without_a_writer_raises`, which replaced the test of the UUID fallback.
+
+### BB-141: Fact extraction wrote to ChromaDB whatever backend was configured
+
+- Symptom: on the `sqlite` or `fts5_only` backend with chromadb installed, every fact extracted from a conversation was also written to a ChromaDB vault that the backend never reads.
+- Root cause: `build_job_context` in `src/hachi/core/runtime/job_handlers.py` always built a vault with `get_memory_vault()`, and typed extraction writes to the vault whenever there is one.
+- Avoid: services built outside a session follow the configured backend; `_job_vault` builds a vault only when `effective_backend` is `chroma`.
+- Locked by: `tests/unit/core/runtime/test_job_handlers.py`.
 
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.

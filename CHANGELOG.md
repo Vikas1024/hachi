@@ -8,16 +8,31 @@ Until 1.0, a minor version can include breaking changes.
 
 ### Added
 
+- On the `sqlite` and `fts5_only` memory backends, the Memory screen lists the user profile, Hachi's directives, and the workspace facts from the memory files.
+- On the `sqlite` and `fts5_only` memory backends, the user profile tools, `/remember`, and the memory API save to and delete from `profile.og`, `agent.og`, and the other memory files, with the same 25-fact limit per profile as ChromaDB.
+- On the `sqlite` and `fts5_only` memory backends, each turn starts with the user's profile, the agent's directives, and the newest facts from the memory files, as it does with ChromaDB.
+- A `sqlite` memory backend (`memory.backend = "sqlite"`, with the `memory` extra) that keeps vectors with `sqlite-vec` next to the keyword index over the `.og` memory files and matches ChromaDB on the memory recall benchmark.
+- A memory recall benchmark (`uv run python -m benchmarks.memory_bench`) that scores each memory backend on 60 facts and 45 queries.
 - A writing style guide in `docs/style-guide.md`, checked on every commit and in CI, where a finding now blocks the change.
 - `pre-commit` hooks for writing style, commit messages, and ruff.
 - Pull request checks for the title, the description, a linked issue, and commit messages.
 - A policy for AI-assisted contributions in `CONTRIBUTING.md`.
 - CI scans every tracked file for committed credentials and fails the build on a match.
 - A docstring layout check (Google style) for files a change touches under `src/`.
+- `scripts/check_standard.py` checks each change against the code standard's ratchet (size, complexity, added ruff rules, environment reads, and strict typing) in pre-commit, preflight, and CI.
+- CI runs the Python test suite again, on Linux, with a coverage floor, and runs the frontend tests.
+- Biome lints and formats the web UI, and `scripts/check_standard.py` fails on new frontend lint findings.
+- `read_env` in `hachi.core.config_loader` for reading one environment variable outside the settings models.
 - A code standard in `docs/engineering/` for structure, Python, TypeScript, the gateway API, and tests, with ADRs that lock the tech stack, keep the engine synchronous, and version the gateway API.
 
 ### Changed
 
+- chromadb is optional: install it with `pip install 'hachi-og[memory]'` (or `uv sync --extra memory`) for semantic memory.
+  Without it, the default `chroma` memory backend falls back to keyword search over the `.og` memory files, and `hachi doctor` says so.
+  Existing semantic memories stay on disk and come back when the extra is installed.
+  A default install has about half as many dependencies and none of chromadb's open advisories.
+- `CODEOWNERS` lists owners by area (core, the `.og` engine, the gateway, the web UI, CI and tooling, and the standard), so assigning an area is a one-line change.
+- The session start hook reminds coding agents of the code standard and the command that checks it.
 - `AGENTS.md` is now the main rules file for coding agents, and `CLAUDE.md` imports it.
 - The architecture overview moved from `ARCHITECTURE.md` to `docs/architecture/README.md`.
 - The code of conduct is now Contributor Covenant 3.0.
@@ -25,6 +40,17 @@ Until 1.0, a minor version can include breaking changes.
 
 ### Fixed
 
+- Without the `memory` extra, `/remember` and `POST /memory/facts` save to the memory files, `/remember` says so when a save fails, and the recall endpoint searches the memory files.
+- On the `sqlite` and `fts5_only` backends, fact extraction no longer also writes to a ChromaDB vault.
+- Without the `memory` extra, Hachi saves facts from conversations to the `.og` memory files and recalls them in later turns; before, it did neither.
+- Without the `memory` extra, keyword memory search finds facts for natural questions; recall at 1 on the memory benchmark rose from 0.29 to 0.71.
+- With the `memory` extra, recall returns every relevant fact under the distance threshold instead of at most one; recall at 1 on the memory benchmark rose from 0.64 to 0.91.
+- Validating a routing change (`POST /config/routing/validate`) reports when a capability is routed to a much pricier model than the default.
+- Waking a durable run no longer logs a job queue failure on every call.
+- The strict mypy gate checks types across Hachi's own modules; before, it read every `hachi` import as untyped.
+- On Python 3.11, the setup wizard's arrow-key menu works instead of falling back to the numbered prompt, and the terminal is restored afterward.
+- `hachi skill new` prints the created path on one line, so it can be copied.
+- QA report file names keep the timezone of the time they were generated for.
 - Garbled text in the TUI's schedule rows and the web UI's voice settings panel.
 - Empty values now show the same marker in the CLI, the TUI, and the web UI.
 - On Windows, unknown API paths return 404 instead of the web app.

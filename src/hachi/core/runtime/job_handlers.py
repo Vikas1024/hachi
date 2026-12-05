@@ -12,7 +12,12 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from hachi.core.memory import MemoryVault
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +38,30 @@ class JobContext:
     llm_client: Any = None
     # MemoryWriter reconstructed from paths for the M1 typed-node path.
     memory_writer: Any = None
+
+
+def _job_vault(factory: Callable[[], MemoryVault] | None) -> MemoryVault | None:
+    """Return the ChromaDB vault a job writes to, or None on another backend (BB-141)."""
+    if factory is not None:
+        try:
+            return factory()
+        except Exception:
+            logger.debug("build_job_context: injected vault factory failed")
+            return None
+    from hachi.core.config_loader import load_effective_config
+    from hachi.core.memory import effective_backend
+
+    # Other backends keep facts only in the .og memory files.
+    if effective_backend(load_effective_config().memory) != "chroma":
+        return None
+    try:
+        from hachi.core.memory import get_memory_vault
+
+        vault: MemoryVault = get_memory_vault()
+        return vault
+    except Exception:
+        logger.debug("build_job_context: memory vault not available")
+        return None
 
 
 def build_job_context(
@@ -66,18 +95,7 @@ def build_job_context(
     ctx = JobContext(session_id=session_id)
 
     # --- vault ---
-    if _vault_factory is not None:
-        try:
-            ctx.vault = _vault_factory()
-        except Exception:
-            logger.debug("build_job_context: injected vault factory failed")
-    else:
-        try:
-            from hachi.core.memory_vault import get_memory_vault
-
-            ctx.vault = get_memory_vault()
-        except Exception:
-            logger.debug("build_job_context: memory vault not available")
+    ctx.vault = _job_vault(_vault_factory)
 
     # --- LLM client ---
     # Reconstructed from app config so fact-extraction survives a restart.
@@ -91,7 +109,7 @@ def build_job_context(
             logger.debug("build_job_context: injected LLM client factory failed")
     else:
         try:
-            from hachi.core.memory_vault import _get_llm_client
+            from hachi.core.memory._vault import _get_llm_client
 
             ctx.llm_client = _get_llm_client()
         except Exception:
@@ -109,11 +127,14 @@ def build_job_context(
                 logger.debug("build_job_context: injected MemoryWriter factory failed")
         else:
             try:
-                from hachi.core.memory_writer import MemoryWriter
+                from hachi.core.memory import MemoryIndex, MemoryWriter
                 from hachi.core.paths import get_hachi_paths
 
                 paths = get_hachi_paths()
-                ctx.memory_writer = MemoryWriter(paths.memory_dir)
+                # Refresh the keyword index that sessions search, so recall sees the
+                # new facts without a restart (BB-138).
+                index = MemoryIndex(memory_dir=paths.memory_dir, db_path=paths.memory_index_db)
+                ctx.memory_writer = MemoryWriter(paths.memory_dir, graph_index=index)
             except Exception:
                 logger.debug(
                     "build_job_context: MemoryWriter not available; falling back to flat path"
@@ -173,7 +194,8 @@ def handle_extract_fact(
         _memory_writer_factory=_memory_writer_factory,
     )
 
-    if ctx.vault is None:
+    # Typed extraction needs only the MemoryWriter; the vault is optional (BB-138).
+    if ctx.vault is None and ctx.memory_writer is None:
         logger.warning(
             "handle_extract_fact: vault not available (ChromaDB not configured?); skipping. "
             "session=%r text_len=%d",
@@ -397,7 +419,7 @@ def _try_index_attachment(file_id: str, name: str, raw_text: str, guarded_text: 
         pass  # Default: index when we can
 
     try:
-        import chromadb  # type: ignore[import-untyped]
+        import chromadb
 
         from hachi.core.paths import get_hachi_paths
 

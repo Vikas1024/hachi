@@ -13,6 +13,7 @@ You don't inherit `AGENTS.md`, so the rules you check are summarized below, and 
 # How to review
 
 1. Run `git status`, `git diff`, and `git diff --staged`.
+   Run `uv run python scripts/check_standard.py` and `uv run python scripts/check_docstrings.py` for the mechanical findings, and report them first.
    If the change is already committed, review `git diff origin/main...HEAD`.
 2. Read `docs/engineering/README.md`, then the page for each area the diff touches: `structure.md`, `python.md`, `typescript.md`, `api.md`, `testing.md`.
    If the change is in `src/hachi/core`, `src/hachi/gateway`, or `frontend`, also read that folder's `AGENTS.md`.
@@ -65,7 +66,7 @@ Frontend:
 - No `any`, non-null assertions, or `as` casts used to quiet the compiler.
 
 Tests:
-- New test files are named for behavior, never a ticket or phase, with a name no other test file uses until pytest's import mode changes under #238.
+- New test files go in the unit (mirroring `src/hachi`), integration, or end-to-end folders under `tests`, as `docs/engineering/testing.md` lays out, and are named for behavior, never a ticket or phase.
 - Tests go through public APIs and mock only the network, the model, the clock, randomness, subprocesses, and the keyring.
 - No sleeps, and no comparisons of values that change between calls.
 - A new module comes with its own tests.

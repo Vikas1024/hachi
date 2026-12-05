@@ -1,0 +1,142 @@
+"""The memory provider interface (ADR-0009).
+
+Every memory backend implements :class:`MemoryProvider`, so the agent doesn't change
+when the store does; ``_backends.py`` lists the backends and picks one.
+
+Lifecycle hooks:
+    initialize()     Called once at boot.
+    upsert()         Store a fact.
+    search()         Retrieve facts for a query.
+    delete()         Remove a fact.
+    sync_turn()      Called after every completed turn (optional).
+    on_session_end() Called at shutdown (optional).
+    shutdown()       Clean up resources (optional).
+"""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from typing import TYPE_CHECKING, Any
+
+from hachi.core.errors import HachiError
+from hachi.core.memory._listing import MemoryListing
+
+if TYPE_CHECKING:
+    from hachi.core.memory._profiles import Profile
+
+
+class MemoryUnavailableError(HachiError):
+    """The memory backend can't store facts, for example because it isn't set up yet."""
+
+    def __init__(self, detail: str) -> None:
+        """Create the error.
+
+        Args:
+            detail: What is missing.
+        """
+        super().__init__(detail, code="memory.unavailable")
+
+
+class MemoryProvider(ABC):
+    """Abstract memory backend interface.
+
+    Subclass this to create custom memory backends. Only upsert, search,
+    delete, and initialize are required. All lifecycle hooks have no-op
+    defaults so backends only implement what they need.
+    """
+
+    @abstractmethod
+    def initialize(self, brain_dir: str) -> None:
+        """Initialize the backend storage.
+
+        Args:
+            brain_dir: The base directory for persistent storage.
+        """
+
+    @abstractmethod
+    def upsert(self, content: str, category: str = "workspace_state") -> str:
+        """Store an atomic fact. Returns the fact ID or an error string.
+
+        Args:
+            content: The fact text to persist.
+            category: Organizational tag for filtering.
+
+        Returns:
+            The unique fact ID, or a 'BLOCKED:<reason>' string on rejection.
+        """
+
+    @abstractmethod
+    def search(self, query: str, top_k: int = 5) -> list[dict[str, Any]]:
+        """Semantic similarity search.
+
+        Args:
+            query: Natural language query to match against stored facts.
+            top_k: Maximum number of results to return.
+
+        Returns:
+            Ranked list of fact dicts with id, content, category, timestamp, raw_content.
+        """
+
+    @abstractmethod
+    def delete(self, fact_id: str) -> bool:
+        """Remove a fact by ID.
+
+        Args:
+            fact_id: The unique identifier of the fact to remove.
+
+        Returns:
+            True if deletion succeeded.
+        """
+
+    def sync_turn(self, user_content: str, assistant_content: str) -> None:  # noqa: B027
+        """Optional: called after every completed turn for background extraction."""
+
+    def on_session_end(self, messages: list[Any]) -> None:  # noqa: B027
+        """Optional: called at shutdown for end-of-session processing."""
+
+    def shutdown(self) -> None:  # noqa: B027
+        """Optional: release resources."""
+
+    def save_profile_fact(self, profile: Profile, content: str, category: str) -> str:  # noqa: ARG002 (a default; backends with profiles override it)
+        """Save a fact to the user's or the agent's profile.
+
+        Args:
+            profile: ``user`` or ``agent``.
+            content: The fact.
+            category: Stored with the fact, such as ``preference``.
+
+        Returns:
+            The fact's id, ``BLOCKED:<threat>``, or ``LIMIT_REACHED`` when the profile
+            is full.
+
+        Raises:
+            MemoryUnavailableError: When the backend keeps no profiles.
+        """
+        raise MemoryUnavailableError("this memory backend keeps no profiles")
+
+    def search_profile(self, query: str, top_k: int = 10) -> list[dict[str, Any]]:  # noqa: ARG002
+        """Search the user's profile; a backend without profiles finds nothing."""
+        return []
+
+    def count_profile(self, profile: Profile) -> int:
+        """Return how many facts a profile holds; a backend without profiles holds none."""
+        return 0
+
+    def read_listing(self) -> MemoryListing:
+        """Return every stored fact, grouped, and the blocked writes, for the Memory screen.
+
+        Returns:
+            The listing, or an empty one for a backend that keeps nothing to list.
+        """
+        return MemoryListing()
+
+    def read_memory_snapshot(self) -> str:
+        """Return the long-term memory block for the start of a turn.
+
+        Backends that keep profiles return the user's profile, the agent's directives,
+        and the newest facts, each under its heading (``_snapshot.py``).
+
+        Returns:
+            The block, or an empty string for a backend without profiles.
+        """
+        return ""

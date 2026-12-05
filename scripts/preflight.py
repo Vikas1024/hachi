@@ -17,8 +17,9 @@ Design notes for this repo:
   (see .claude/hooks/auto_format.py).
 - `mypy` runs the scoped strict gate (mypy-strict-gate.ini), not the full tree.
   The full tree has known existing errors and is advisory in CI.
-- pytest runs the full suite (the contract, CLAUDE.md Rule 2) sequentially, deliberately
-  without `-n auto`. Parallel workers starve the wall-clock timing tests
+- pytest runs the full suite (the contract, CLAUDE.md Rule 2) with the coverage floor,
+  sequentially and deliberately without `-n auto`. Parallel workers starve the
+  wall-clock timing tests
   (e.g. `test_two_sessions_run_concurrently`, the notifier non-blocking test) and make the
   gate flaky, so tests run one at a time.
 """
@@ -96,8 +97,10 @@ STEPS: list[Step] = [
     # and [tool.ruff.lint.pylint]. deptry currently flags 4 declared-but-unused SDK extras.
     Step("deptry (unused/missing deps)", [["uv", "run", "deptry", "src"]], blocking=False),
     Step("vulture (dead code)", [["uv", "run", "vulture"]], blocking=False),
+    # Totals at ruff's default limits, for the trend. The blocking per-change comparison
+    # is the "code standard" step below.
     Step(
-        "complexity (PLR outliers)",
+        "complexity (totals)",
         [
             [
                 "uv",
@@ -106,7 +109,7 @@ STEPS: list[Step] = [
                 "check",
                 "src",
                 "--select",
-                "PLR0911,PLR0912,PLR0913,PLR0915",
+                "C901,PLR0911,PLR0912,PLR0913,PLR0915",
                 "--statistics",
             ]
         ],
@@ -124,6 +127,14 @@ STEPS: list[Step] = [
     Step(
         "docstrings (changed files)",
         [["uv", "run", "python", "scripts/check_docstrings.py"]],
+        blocking=False,
+    ),
+    # The code standard's ratchet in files changed since origin/main: size, complexity,
+    # the added ruff groups, environment reads, and strict typing. Advisory here for the
+    # same reason as the docstring step; CI blocks on it for each pull request.
+    Step(
+        "code standard (changed files)",
+        [["uv", "run", "python", "scripts/check_standard.py"]],
         blocking=False,
     ),
     Step("prose (style guide)", [["uv", "run", "python", "scripts/check_prose.py", "--stats"]]),
@@ -172,6 +183,11 @@ STEPS: list[Step] = [
     ),
     Step("frontend vitest", [["npm", "run", "--prefix", "frontend", "test"]], needs_frontend=True),
     Step(
+        "frontend format (Biome)",
+        [["npm", "run", "--prefix", "frontend", "check:format"]],
+        needs_frontend=True,
+    ),
+    Step(
         "openapi <-> frontend contract",
         [
             ["uv", "run", "hachi", "gateway-openapi", "--output", "openapi/hachi-openapi.json"],
@@ -180,12 +196,9 @@ STEPS: list[Step] = [
         needs_frontend=True,
     ),
     # Slow steps, skipped by --quick.
-    # Deferred (2026-11-21): advisory to match CI, which first made the test matrix
-    # non-blocking and then removed it (2026-11-23). See docs/DECISIONS.md, "CI test
-    # matrix + benchmark deferred". This gate must not be stricter than CI (BB-99), so
-    # the two move together: to re-arm, restore the CI `test` job and drop
-    # `blocking=False` here.
-    Step("pytest (full suite)", [["uv", "run", "pytest", "-q"]], blocking=False, in_quick=False),
+    # Blocking, with the coverage floor, to match the CI `test` job (BB-99: this gate
+    # and CI move together).
+    Step("pytest (full suite)", [["uv", "run", "pytest", "-q", "--cov"]], in_quick=False),
     Step(
         "frontend build",
         [["npm", "run", "--prefix", "frontend", "build"]],

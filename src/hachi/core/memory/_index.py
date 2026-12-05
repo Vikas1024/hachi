@@ -1,5 +1,4 @@
-"""
-MemoryIndex: the read side of memory, an FTS5 index over memory/*.og files.
+"""MemoryIndex: the read side of memory, an FTS5 index over memory/*.og files.
 
 Provides BM25-scored symbolic retrieval over the user's personal memory graph
 (profile.og, agent.og, projects/*.og, people/*.og, journal/*.og). Results are
@@ -12,13 +11,18 @@ MemoryIndex only reads from ``memory/*.og`` files.
 
 from __future__ import annotations
 
+import json
 import logging
+import re
 import sqlite3
 from collections.abc import Generator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +35,11 @@ CREATE TABLE IF NOT EXISTS mem_nodes (
     keywords    TEXT NOT NULL DEFAULT '',
     dense       TEXT NOT NULL DEFAULT '',
     updated_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS mem_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
 );
 
 CREATE VIRTUAL TABLE IF NOT EXISTS mem_fts USING fts5(
@@ -99,12 +108,14 @@ class MemoryIndex:
                 logger.warning("MemoryIndex: og_engine parser not available; index is empty")
                 return 0
 
+        refreshed_at = datetime.now(UTC).isoformat()
         nodes: list[dict[str, str]] = []
         for og_file in og_files:
             rel = og_file.relative_to(self._memory_dir)
             file_stem = rel.stem  # e.g. "profile" from "profile.og"
             try:
                 parsed = parse_og_file(str(og_file))
+                written = _node_write_times(og_file.read_text(encoding="utf-8"))
             except Exception as exc:
                 logger.debug("MemoryIndex: skipping %s: %s", og_file, exc)
                 continue
@@ -121,7 +132,7 @@ class MemoryIndex:
                         "name": node.name,
                         "keywords": kw_text,
                         "dense": node.dense or "",
-                        "updated_at": datetime.now(UTC).isoformat(),
+                        "updated_at": written.get(node.name, refreshed_at),
                         "searchable": searchable,
                     }
                 )
@@ -129,6 +140,10 @@ class MemoryIndex:
         with self._conn() as conn:
             conn.execute("DELETE FROM mem_fts")
             conn.execute("DELETE FROM mem_nodes")
+            conn.execute(
+                "INSERT OR REPLACE INTO mem_meta (key, value) VALUES ('refreshed_at', ?)",
+                (refreshed_at,),
+            )
             if nodes:
                 conn.executemany(
                     "INSERT OR REPLACE INTO mem_nodes"
@@ -149,17 +164,24 @@ class MemoryIndex:
     # Search
     # ------------------------------------------------------------------
 
-    def search(self, query: str, top_k: int = 5) -> list[dict[str, Any]]:
+    def search(
+        self, query: str, top_k: int = 5, *, file_name: str | None = None
+    ) -> list[dict[str, Any]]:
         """BM25-ranked search over memory nodes.
 
-        Returns dicts compatible with ``MemoryVault.semantic_search()`` results:
-        ``{id, content, raw_content, category, timestamp}``.
+        Args:
+            query: The text to search for.
+            top_k: The most results to return.
+            file_name: Only search one top-level memory file, such as ``profile``.
+
+        Returns:
+            Dicts compatible with ``MemoryVault.semantic_search()`` results:
+            ``{id, content, raw_content, category, timestamp}``.
         """
         if not query.strip():
             return []
 
-        # Sanitize: FTS5 MATCH will throw on unbalanced quotes/operators
-        safe_query = _sanitize_fts5(query)
+        safe_query = _match_expression(query)
         if not safe_query:
             return []
 
@@ -170,26 +192,91 @@ class MemoryIndex:
                     SELECT n.node_id, n.node_type, n.dense, n.name
                     FROM mem_fts AS f
                     JOIN mem_nodes n ON n.node_id = f.node_id
-                    WHERE mem_fts MATCH ?
+                    WHERE mem_fts MATCH ? AND (? IS NULL OR n.node_id LIKE ?)
                     ORDER BY bm25(mem_fts)
                     LIMIT ?
                     """,
-                    (safe_query, top_k),
+                    (safe_query, file_name, f"{file_name}:%", top_k),
                 ).fetchall()
         except sqlite3.OperationalError as exc:
             logger.debug("MemoryIndex search error (%s): %s", query, exc)
             return []
 
-        return [
-            {
-                "id": row["node_id"],
-                "content": row["dense"] or row["name"],
-                "raw_content": row["dense"] or row["name"],
-                "category": row["node_type"],
-                "timestamp": "",
-            }
-            for row in rows
-        ]
+        return [_result(row) for row in rows]
+
+    @property
+    def db_path(self) -> Path:
+        """The SQLite file that holds the index."""
+        return self._db_path
+
+    def read_refresh_time(self) -> str:
+        """Return when the index was last rebuilt, or an empty string if it never was."""
+        with self._conn() as conn:
+            row = conn.execute("SELECT value FROM mem_meta WHERE key = 'refreshed_at'").fetchone()
+            return str(row[0]) if row else ""
+
+    def read_file_nodes(self, file_name: str, limit: int) -> list[dict[str, str]]:
+        """Return the newest nodes of one top-level memory file, such as ``profile``.
+
+        Args:
+            file_name: The file's name without ``.og``; files in subfolders don't match.
+            limit: The most nodes to return.
+
+        Returns:
+            Nodes shaped like search results, newest first.
+        """
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT node_id, node_type, dense, name FROM mem_nodes"
+                " WHERE node_id LIKE ? ORDER BY updated_at DESC LIMIT ?",
+                (f"{file_name}:%", limit),
+            ).fetchall()
+        return [_result(row) for row in rows]
+
+    def read_recent_facts(self, limit: int) -> list[dict[str, str]]:
+        """Return the newest fact and task nodes, outside the profile and agent files.
+
+        Args:
+            limit: The most nodes to return.
+
+        Returns:
+            Nodes shaped like search results, newest first.
+        """
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT node_id, node_type, dense, name FROM mem_nodes"
+                " WHERE node_type IN ('fact', 'task')"
+                " AND node_id NOT LIKE 'profile:%' AND node_id NOT LIKE 'agent:%'"
+                " ORDER BY updated_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [_result(row) for row in rows]
+
+    def read_node_texts(self) -> dict[str, str]:
+        """Return each node's text, the fact itself or else its name, by node id."""
+        with self._conn() as conn:
+            rows = conn.execute("SELECT node_id, dense, name FROM mem_nodes").fetchall()
+        return {row["node_id"]: row["dense"] or row["name"] for row in rows}
+
+    def read_nodes(self, node_ids: Sequence[str]) -> list[dict[str, str]]:
+        """Return the nodes with these ids, shaped like search results and in the same order.
+
+        Args:
+            node_ids: The ids to look up; ids that aren't indexed are skipped.
+
+        Returns:
+            One result per indexed id.
+        """
+        if not node_ids:
+            return []
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT node_id, node_type, dense, name FROM mem_nodes"
+                " WHERE node_id IN (SELECT value FROM json_each(?))",
+                (json.dumps(list(node_ids)),),
+            ).fetchall()
+        found = {row["node_id"]: _result(row) for row in rows}
+        return [found[node_id] for node_id in node_ids if node_id in found]
 
     @property
     def node_count(self) -> int:
@@ -197,6 +284,126 @@ class MemoryIndex:
         with self._conn() as conn:
             row = conn.execute("SELECT COUNT(*) FROM mem_nodes").fetchone()
             return int(row[0]) if row else 0
+
+
+# Words too common to tell facts apart. A query made only of these finds nothing.
+_STOPWORDS = frozenset(
+    {
+        "a",
+        "about",
+        "an",
+        "and",
+        "are",
+        "as",
+        "at",
+        "be",
+        "by",
+        "can",
+        "could",
+        "did",
+        "do",
+        "does",
+        "for",
+        "from",
+        "had",
+        "has",
+        "have",
+        "how",
+        "i",
+        "if",
+        "in",
+        "into",
+        "is",
+        "it",
+        "its",
+        "me",
+        "my",
+        "of",
+        "on",
+        "or",
+        "our",
+        "should",
+        "so",
+        "than",
+        "that",
+        "the",
+        "their",
+        "them",
+        "then",
+        "there",
+        "these",
+        "they",
+        "this",
+        "to",
+        "was",
+        "we",
+        "were",
+        "what",
+        "when",
+        "where",
+        "which",
+        "who",
+        "whom",
+        "why",
+        "will",
+        "with",
+        "would",
+        "you",
+        "your",
+    }
+)
+_WORD = re.compile(r"[A-Za-z0-9]+")
+
+
+_NODE_HEADER = re.compile(r"^::node\[([^\]]+)\]", re.MULTILINE)
+_UPDATED = re.compile(r"->\[:updated=([^\]]+)\]")
+
+
+def _node_write_times(text: str) -> dict[str, str]:
+    """Map each node in an ``.og`` file to the ``updated`` time MemoryWriter stamped on it.
+
+    The ``.og`` parser keeps no edge attributes, so the times are read from the text.
+    """
+    headers = list(_NODE_HEADER.finditer(text))
+    times: dict[str, str] = {}
+    for header, following in zip(headers, [*headers[1:], None], strict=True):
+        block = text[header.end() : following.start() if following else len(text)]
+        updated = _UPDATED.search(block)
+        if updated:
+            times[header.group(1)] = updated.group(1).strip()
+    return times
+
+
+def _result(row: sqlite3.Row) -> dict[str, str]:
+    """Shape an indexed node like a ``MemoryVault.semantic_search()`` result."""
+    return {
+        "id": row["node_id"],
+        "content": row["dense"] or row["name"],
+        "raw_content": row["dense"] or row["name"],
+        "category": row["node_type"],
+        "timestamp": "",
+    }
+
+
+def _match_expression(query: str) -> str:
+    """Build an FTS5 MATCH expression that finds facts sharing any meaningful word.
+
+    FTS5 treats words separated by spaces as AND, so a question would need every
+    word, including "what" and "the", in one fact (BB-137). Quoting each remaining
+    word and joining them with OR matches any of them, and BM25 ranks the facts that
+    share more and rarer words first. The porter tokenizer stems both sides.
+
+    Args:
+        query: The text to search for.
+
+    Returns:
+        The MATCH expression, or an empty string when no meaningful word is left.
+    """
+    words = (w.lower() for w in _WORD.findall(_sanitize_fts5(query)))
+    terms = [w for w in dict.fromkeys(words) if w not in _STOPWORDS]
+    if not terms:
+        return ""
+    return "text : (" + " OR ".join(f'"{t}"' for t in terms) + ")"
 
 
 def _sanitize_fts5(query: str) -> str:

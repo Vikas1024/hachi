@@ -7,9 +7,9 @@ The memory system was audited and hardened under issue 10 (see `docs/DECISIONS.m
 
 | Layer | Store | Lifetime | Code |
 |---|---|---|---|
-| Active context | in-process message history | current session, compacted | `core/memory.py` (`MemoryManager`) |
+| Active context | in-process message history | current session, compacted | `core/memory/_session.py` (`MemoryManager`) |
 | SessionStore | SQLite transcript (`sessions.db`) | durable, per session | `core/session_store.py` |
-| MemoryVault | ChromaDB vectors | durable, long-lived facts | `core/memory_vault.py` |
+| MemoryVault | ChromaDB vectors, with the `memory` extra | durable, long-lived facts | `core/memory/_vault.py` |
 
 The MemoryVault is split into four collections:
 
@@ -19,6 +19,36 @@ The MemoryVault is split into four collections:
 - `delegation_log`: sub-agent delegation outcomes
 
 All writes are routed through the durable jobs queue (`jobs/queue.py`) so a turn is never blocked on embedding/IO; a resident worker drains it.
+
+## Semantic memory and the memory extra
+
+Semantic memory comes with the optional `memory` extra, which installs both semantic backends:
+
+```bash
+pip install 'hachi-og[memory]'   # or, from a clone: uv sync --extra memory
+```
+
+- `chroma`, the default: the MemoryVault on ChromaDB.
+- `sqlite`: keyword and vector search over the `.og` memory files, in the SQLite index next to them.
+  Vectors come from `sqlite-vec`, and text is embedded with `all-MiniLM-L6-v2` on ONNX Runtime, the model ChromaDB uses, so both backends give the same vectors.
+  The model files, about 90 MB, are downloaded from Hugging Face at a pinned revision the first time Hachi embeds text, checked against their SHA-256 hashes, and kept in Hachi's cache folder.
+  The vector index rebuilds from the `.og` files, so deleting it loses nothing.
+
+Without the extra, both fall back to `fts5_only`: keyword search over the `.og` memory files.
+`sqlite` also falls back when Python's `sqlite3` module can't load extensions, as with the python.org installer for macOS.
+A Python that uv installs (`uv python install 3.11`) can load them on Linux, macOS, and Windows.
+Hachi logs a warning at startup, and `hachi doctor` shows the backend in use as `memory_backend`.
+Facts already stored in ChromaDB stay on disk, and Hachi uses them again once the extra is installed.
+
+To try the SQLite backend, set it in `settings.toml`:
+
+```toml
+[memory]
+backend = "sqlite"
+```
+
+[ADR-0009](../architecture/adr/0009-store-memory-in-sqlite.md) moves semantic memory to SQLite, with the `.og` files as the source of truth, so that semantic recall no longer needs ChromaDB.
+The `sqlite` backend is its third step; making it the default, with a migration for existing vaults, is the next.
 
 ## Writing
 
@@ -53,6 +83,12 @@ Recall is query-driven, not bulk-injected, for the workspace store:
   It now calls `get_recent_facts(limit=8)`, an unbiased recency fetch, so the snapshot reflects what's recent.
 - Profiles: `user_profile` and `agent_profile` are small (≤25) and injected into the session-stable, prefix-cached system block.
   Bulk injection here is acceptable because the size is bounded; it is not done for the unbounded `core_memory`.
+- Without a vault, on the `sqlite` and `fts5_only` backends, the same block comes from the memory files: the user profile from `profile.og`, the agent's directives from `agent.og`, and the eight newest fact and task nodes, newest first, each read with the memory guard.
+  `memory/_snapshot.py` builds the block for both kinds of backend, with the same headings.
+- On those backends the profiles are edited in the same files: `core_save_user_profile`, `/remember`, and `POST /memory/facts` write to `profile.og` (and the `agent_profile` group to `agent.og`) through `memory/_profiles.py`, with the vault's limit of 25 facts per profile and the memory guard.
+  Deleting a fact, with `core_delete_memory`, `core_delete_user_profile`, or `DELETE /memory/facts/{id}`, removes its node from its file; ids look like `profile:pref-1a2b3c` or `core_memory:fact-1a2b3c`.
+- The Memory screen (`GET /memory`) lists the same three groups on every backend, through `memory/_listing.py`: about you, about Hachi, and the workspace.
+  The memory files keep no quarantine yet, so their listing shows no blocked writes.
 
 ### Retrieval-quality controls (issue 10)
 
@@ -75,6 +111,8 @@ Optional hybrid retrieval: with `memory.graph = true` an FTS5 (BM25) keyword ind
 It is off by default.
 
 ## Benchmark-style assessment
+
+The [memory recall benchmark](../reference/memory-benchmark.md) measures recall on a fixed corpus; the table below is the earlier design estimate.
 
 This is a design-level estimate from the audit (no live corpus; reasoned from the code):
 

@@ -5,7 +5,7 @@ Tests:
   2. resolve_provider("fts5_only") returns FTS5MemoryProvider.
   3. FTS5MemoryProvider.search() returns [] when no graph index attached.
   4. FTS5MemoryProvider.search() delegates to attached graph index.
-  5. FTS5MemoryProvider.upsert() returns a valid string ID (fallback UUID).
+  5. FTS5MemoryProvider.upsert() raises when it has no MemoryWriter (BB-140).
   6. FTS5MemoryProvider.delete() always returns False (not supported).
   7. chroma_to_files() dry_run=True writes nothing to disk.
   8. chroma_to_files() exports facts from a mock Chroma vault.
@@ -18,6 +18,8 @@ from __future__ import annotations
 
 from pathlib import Path
 from unittest.mock import MagicMock
+
+import pytest
 
 # ---------------------------------------------------------------------------
 # 1. MemoryBackend literal accepts "fts5_only"
@@ -37,7 +39,7 @@ def test_memory_backend_literal_fts5_only() -> None:
 
 
 def test_resolve_provider_fts5_only() -> None:
-    from hachi.core.memory_provider import FTS5MemoryProvider, resolve_provider
+    from hachi.core.memory import FTS5MemoryProvider, resolve_provider
     from hachi.core.settings import MemorySettings
 
     settings = MemorySettings(backend="fts5_only")
@@ -51,7 +53,7 @@ def test_resolve_provider_fts5_only() -> None:
 
 
 def test_fts5_provider_search_no_index() -> None:
-    from hachi.core.memory_provider import FTS5MemoryProvider
+    from hachi.core.memory import FTS5MemoryProvider
 
     provider = FTS5MemoryProvider()
     provider.initialize(brain_dir="/tmp/fake")
@@ -65,7 +67,7 @@ def test_fts5_provider_search_no_index() -> None:
 
 
 def test_fts5_provider_search_delegates() -> None:
-    from hachi.core.memory_provider import FTS5MemoryProvider
+    from hachi.core.memory import FTS5MemoryProvider
 
     mock_index = MagicMock()
     mock_index.search.return_value = [
@@ -82,17 +84,17 @@ def test_fts5_provider_search_delegates() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 5. FTS5MemoryProvider.upsert() returns a non-empty string (fallback UUID)
+# 5. FTS5MemoryProvider.upsert() raises when it has no writer
 # ---------------------------------------------------------------------------
 
 
-def test_fts5_provider_upsert_fallback_uuid() -> None:
-    from hachi.core.memory_provider import FTS5MemoryProvider
+def test_fts5_provider_upsert_without_a_writer_raises() -> None:
+    """BB-140: an id for an unwritten fact let callers report a save that didn't happen."""
+    from hachi.core.memory import FTS5MemoryProvider, MemoryUnavailableError
 
     provider = FTS5MemoryProvider()
-    fact_id = provider.upsert("billing migrate schema", category="task")
-    assert isinstance(fact_id, str)
-    assert len(fact_id) > 0
+    with pytest.raises(MemoryUnavailableError):
+        provider.upsert("billing migrate schema", category="task")
 
 
 # ---------------------------------------------------------------------------
@@ -101,7 +103,7 @@ def test_fts5_provider_upsert_fallback_uuid() -> None:
 
 
 def test_fts5_provider_delete_returns_false() -> None:
-    from hachi.core.memory_provider import FTS5MemoryProvider
+    from hachi.core.memory import FTS5MemoryProvider
 
     provider = FTS5MemoryProvider()
     assert provider.delete("any-id") is False
@@ -113,7 +115,7 @@ def test_fts5_provider_delete_returns_false() -> None:
 
 
 def test_chroma_to_files_dry_run_writes_nothing(tmp_path: Path) -> None:
-    from hachi.core.memory_exporter import chroma_to_files
+    from hachi.core.memory import chroma_to_files
 
     vault = _mock_vault_with_facts()
     result = chroma_to_files(vault, memory_dir=tmp_path, dry_run=True)
@@ -131,7 +133,7 @@ def test_chroma_to_files_dry_run_writes_nothing(tmp_path: Path) -> None:
 
 
 def test_chroma_to_files_exports_facts(tmp_path: Path) -> None:
-    from hachi.core.memory_exporter import chroma_to_files
+    from hachi.core.memory import chroma_to_files
 
     vault = _mock_vault_with_facts()
     result = chroma_to_files(vault, memory_dir=tmp_path, dry_run=False)
@@ -154,7 +156,7 @@ def test_chroma_to_files_exports_facts(tmp_path: Path) -> None:
 
 
 def test_chroma_to_files_skips_existing(tmp_path: Path) -> None:
-    from hachi.core.memory_exporter import chroma_to_files
+    from hachi.core.memory import chroma_to_files
 
     vault = _mock_vault_with_facts()
     # First run
@@ -172,7 +174,7 @@ def test_chroma_to_files_skips_existing(tmp_path: Path) -> None:
 
 
 def test_export_result_str() -> None:
-    from hachi.core.memory_exporter import ExportResult
+    from hachi.core.memory import ExportResult
 
     r = ExportResult(exported=5, skipped_existing=2, errors=0, output_files=["a.og", "b.og"])
     s = str(r)
@@ -186,7 +188,7 @@ def test_export_result_str() -> None:
 
 
 def test_extract_keywords_strips_stopwords() -> None:
-    from hachi.core.memory_exporter import _extract_keywords
+    from hachi.core.memory._exporter import _extract_keywords
 
     kw = _extract_keywords("the billing task is open and needs migration", max_kw=5)
     assert "the" not in kw

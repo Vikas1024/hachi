@@ -18,7 +18,7 @@ Tool configuration goes in `pyproject.toml` when the tool supports it.
 | `scripts/` | Repo tooling: the preflight gate, the prose and docstring checks, and pull request checks. |
 | `openapi/` | The generated OpenAPI file, the contract between the gateway and the frontend. |
 | `spec/` | The normative `.og` spec and its conformance fixtures. |
-| `benchmarks/` | The `.og` token benchmark and the cost baseline. |
+| `benchmarks/` | The `.og` token benchmark, the memory recall benchmark, and the cost baseline. |
 | `qa/` | The pytest metrics plugin and the isolated runtime fixtures. |
 | `design-system/` | The design bundle that design tools read. |
 | `.claude/` | Claude Code hooks and role subagents. |
@@ -31,7 +31,7 @@ Tool configuration goes in `pyproject.toml` when the tool supports it.
 | `install.sh`, `install.ps1`, `hachi`, `hachi.bat` | Installers and the launchers that run the CLI from the project's virtual environment. |
 | `Dockerfile`, `docker-compose.yml`, `.dockerignore` | The container build. |
 | `settings.example.toml` | An annotated example of the user settings file. |
-| `.gitattributes`, `.gitignore`, `.pre-commit-config.yaml`, `.secret-scan-allowlist`, `CODEOWNERS` | Git, commit hook, secret scan, and review settings. |
+| `.gitattributes`, `.git-blame-ignore-revs`, `.gitignore`, `.pre-commit-config.yaml`, `.secret-scan-allowlist`, `CODEOWNERS` | Git, blame, commit hook, secret scan, and review settings. |
 
 ## Layers
 
@@ -66,7 +66,7 @@ The target layout splits it into these subpackages, and each cleanup issue under
 |:--|:--|:--|
 | `core.agent` | The execution loop and what one turn needs. | `loop.py`, `turn_context.py`, `prompt_composer.py`, `tool_results.py`, `sub_agent.py`, `lease_manager.py`, `workflow_composer.py`, `idempotency.py` |
 | `core.llm` | Model clients, providers, routing, and cost. | `llm.py`, `unofficial_providers.py`, `cost.py`, `cache_observability.py`, and the `providers` and `routing` subpackages |
-| `core.memory` | Storing, indexing, and recalling memory. | `memory.py`, the `memory_*.py` modules except `memory_guard.py`, `conversation_memory.py`, `graph_recall.py`, `user_profile.py` |
+| `core.memory` | Storing, indexing, and recalling memory. | Done in #255: the former `memory.py` (now `_session.py`), the `memory_*.py` modules except `memory_guard.py`, `conversation_memory.py`, `graph_recall.py`, and `user_profile.py` |
 | `core.security` | Permissions, approvals, secrets, sandboxing, rate limits, and untrusted input. | `permissions.py`, `approvals.py`, `sandbox.py`, `net_guard.py`, `secret_scanner.py`, `secret_store.py`, `credential_vault.py`, `untrusted_content.py`, `memory_guard.py`, `archive_safety.py`, `rate_limit.py` |
 | `core.sessions` | Session persistence and titles. | `session_store.py`, `session_titler.py` |
 | `core.config` | Settings, paths, and first-run setup. | `settings.py`, `config_loader.py`, `config_validate.py`, `paths.py`, `timezones.py`, `onboarding.py`, `suggestion_chips.py` |
@@ -136,7 +136,9 @@ When a function needs more, group the related arguments into a dataclass.
 
 A file or function already over a limit must not grow, with one allowance: a change may add up to 10 lines to such a file for an import, a call into new code, or a registration line.
 Everything else the change needs goes in a new module.
-A change inside an over-limit function, such as a bug fix, is fine as long as the function grows only by the allowance.
+In a Python file, growth counts lines of code: docstrings, comments, and blank lines don't count, because a change must fix the docstrings of every file it touches.
+A change inside an over-limit function, such as a bug fix, may add up to 10 statements to it; its complexity, branches, returns, and arguments must not grow.
+`scripts/check_standard.py` checks all of these against the merge base of each change.
 
 ## Naming
 

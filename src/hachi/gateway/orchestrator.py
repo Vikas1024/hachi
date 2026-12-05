@@ -1,5 +1,4 @@
-"""
-Gateway Orchestrator
+"""The gateway orchestrator.
 
 Binds the LLM client, workspace, skill engine, memory manager, integration runtime,
 MCP servers, and all tools into a cohesive agent session.
@@ -38,9 +37,13 @@ from hachi.core.integrations import IntegrationRuntime
 from hachi.core.llm import BaseLLMClient, Message, UnconfiguredLLMClient, create_llm_client
 from hachi.core.loop import ExecutionLoop, ToolRegistry
 from hachi.core.mcp_client import MCPManager, MCPServerConfig
-from hachi.core.memory import MemoryManager
-from hachi.core.memory_provider import ChromaMemoryProvider, resolve_provider
-from hachi.core.memory_vault import MemoryVault
+from hachi.core.memory import (
+    ChromaMemoryProvider,
+    MemoryManager,
+    MemoryProvider,
+    MemoryVault,
+    resolve_provider,
+)
 from hachi.core.obs.trace import TraceContext
 from hachi.core.obs.trace import bind as _bind_trace_ctx
 from hachi.core.paths import get_hachi_paths
@@ -91,7 +94,12 @@ from hachi.core.session_titler import generate_title
 from hachi.core.sub_agent import DEFAULT_SUB_AGENT_MODEL
 from hachi.core.tracing import configure_from_env, span
 from hachi.core.turn_context import TurnContext
-from hachi.gateway.tool_registration import BootDeps, ToolRegistrar, ToolSpec
+from hachi.gateway.tool_registration import (
+    BootDeps,
+    ToolRegistrar,
+    ToolSpec,
+    register_memory_tool_set,
+)
 from hachi.gateway.workspace import (
     get_skills_dir,
     get_workspace_dir,
@@ -121,7 +129,7 @@ from hachi.tools.config_tools import register_config_tools
 from hachi.tools.delegation_tools import register_delegation_tools
 from hachi.tools.file_tools import register_file_tools
 from hachi.tools.google_tools import GOOGLE_TOOL_NAMES, register_google_tools
-from hachi.tools.memory_tools import register_memory_tools, register_session_tools
+from hachi.tools.memory_tools import register_session_tools
 from hachi.tools.messaging_tools import register_messaging_tools
 from hachi.tools.notification_tools import register_notification_tools
 from hachi.tools.og_tools import USE_TOOLS_SCHEMA, _make_use_tools, register_og_tools
@@ -139,6 +147,8 @@ logger = logging.getLogger(__name__)
 
 @dataclass(slots=True)
 class CapabilityDescriptor:
+    """One capability, such as an integration, and whether it is ready to use."""
+
     id: str
     kind: str
     enabled: bool
@@ -519,6 +529,10 @@ class AgentSession:
       task, extracting facts in the background without tool calls.
     """
 
+    # The memory backend: it searches when there is no vault, and builds each turn's
+    # long-term memory block on every backend (#292).
+    _memory_provider: MemoryProvider | None = None
+
     def __init__(
         self,
         loop: ExecutionLoop,
@@ -613,6 +627,11 @@ class AgentSession:
 
     def set_vault(self, vault: MemoryVault):
         self.vault = vault
+        self._memory_provider = ChromaMemoryProvider(vault=vault) if vault is not None else None
+
+    def set_memory_provider(self, provider: MemoryProvider | None) -> None:
+        """Use *provider* for recall without a vault and for each turn's memory block."""
+        self._memory_provider = provider
 
     def reload_search_provider(self) -> bool:
         """Re-evaluate search-provider availability after a credential change (BB-11).
@@ -750,7 +769,7 @@ class AgentSession:
         Reads the pending_diffs.json file written by MemoryGardener.run().
         Returns an empty list if the file is missing or unreadable.
         """
-        from hachi.core.memory_gardener import GardeningResult
+        from hachi.core.memory import GardeningResult
 
         memory_dir = getattr(self.memory, "memory_dir", None)
         if memory_dir is None:
@@ -824,11 +843,22 @@ class AgentSession:
             return False
         return self._session_store.delete_session(session_id)
 
+    @property
+    def memory_provider(self) -> MemoryProvider | None:
+        """The session's memory backend, which the gateway uses when there is no vault."""
+        return self._memory_provider
+
+    def search_memory(self, query: str, top_k: int) -> list[dict[str, Any]]:
+        """Search the vault, or the keyword-only provider when there is no vault (BB-138)."""
+        if self.vault:
+            return self.vault.semantic_search(query, top_k=top_k)
+        if self._memory_provider is not None:
+            return self._memory_provider.search(query, top_k=top_k)
+        return []
+
     def query_memory_recall(self, query: str, top_k: int = 8) -> tuple[MemoryRecallSnapshot, ...]:
         """Immutable memory recall search snapshots."""
-        if not self.vault:
-            return tuple()
-        rows = self.vault.semantic_search(query, top_k=top_k)
+        rows = self.search_memory(query, top_k)
         return tuple(
             MemoryRecallSnapshot(
                 fact_id=row.get("id", ""),
@@ -1077,69 +1107,26 @@ class AgentSession:
     def snapshot_memory_facts(self) -> dict:
         """Return grouped memory facts, blocked items, and proposed changes for the web UI.
 
-        Enumerates the three vault collections (user_profile, agent_profile, core_memory)
-        and the quarantine collection, building a structured payload for the Memory screen.
+        The session's memory provider lists the facts about the user, about Hachi,
+        and about the workspace, and the writes the memory guard blocked, from the
+        vault or from the memory files.
 
         Returns:
             Dict with keys ``groups`` (list of fact groups), ``blocked`` (list of quarantined
             items), and ``proposed`` (always None; there is no moderation pipeline yet).
         """
-        if self.vault is None:
+        if self._memory_provider is None:
             return {"groups": [], "blocked": [], "proposed": None}
-
-        groups: list[dict] = []
-
-        collection_defs = [
-            (self.vault.user_collection, "user_profile", "About you"),
-            (self.vault.agent_profile, "agent_profile", "About Hachi"),
-            (self.vault.collection, "core_memory", "Workspace"),
+        listing = self._memory_provider.read_listing()
+        groups = [
+            {
+                "id": group.id,
+                "title": group.title,
+                "facts": [{"id": f.id, "text": f.text, "source": f.source} for f in group.facts],
+            }
+            for group in listing.groups
         ]
-
-        for coll, group_id, title in collection_defs:
-            facts: list[dict] = []
-            try:
-                rows = coll.get()
-                ids = rows.get("ids", [])
-                docs = rows.get("documents", [])
-                metas = rows.get("metadatas", []) or []
-                for i, fact_id in enumerate(ids):
-                    doc = docs[i] if i < len(docs) else ""
-                    meta = (metas[i] if i < len(metas) else None) or {}
-                    facts.append(
-                        {
-                            "id": fact_id,
-                            "text": doc,
-                            "source": meta.get("category", ""),
-                        }
-                    )
-            except Exception:
-                # One bad collection must not kill the whole response,
-                # but log so ChromaDB/persistence failures are visible.
-                logger.warning(
-                    "snapshot_memory_facts: failed to enumerate collection %r",
-                    group_id,
-                    exc_info=True,
-                )
-            groups.append({"id": group_id, "title": title, "facts": facts})
-
-        blocked: list[dict] = []
-        try:
-            quarantine_rows = self.vault.get_quarantine_entries()
-            for row in quarantine_rows:
-                blocked.append(
-                    {
-                        "id": row.get("id", ""),
-                        "text": row.get("content", ""),
-                        # Reason sourced from threat metadata fields; tolerate absence.
-                        "reason": row.get("threat_id") or row.get("status") or "quarantined",
-                    }
-                )
-        except Exception:
-            # Quarantine enumeration errors must not kill the response; log them.
-            logger.warning(
-                "snapshot_memory_facts: failed to enumerate quarantine entries", exc_info=True
-            )
-
+        blocked = [{"id": b.id, "text": b.text, "reason": b.reason} for b in listing.blocked]
         # proposed: no moderation pipeline yet, so always null.
         return {"groups": groups, "blocked": blocked, "proposed": None}
 
@@ -1161,61 +1148,21 @@ class AgentSession:
     def _build_frozen_snapshot(self) -> str:
         """Build the memory snapshot used for the current chat turn.
 
-        Called at the start of each chat() call. Combines user profile facts
-        with top workspace facts so explicit memory saves are reflected on the
-        very next turn.
+        Called at the start of each chat() call. The session's memory provider builds
+        the user profile, the agent's directives, and the newest facts, from the vault
+        or the memory files, so explicit memory saves show on the very next turn.
 
         Returns:
-            A formatted string block, or empty string if no vault/facts exist.
+            A formatted string block, or an empty string when memory holds none of them.
         """
-        if not self.vault:
+        if self._memory_provider is None:
             return ""
-
-        parts = []
-
-        # User profile (bounded, high-value)
-        profile = self.vault.get_user_snapshot()
-        if profile:
-            parts.append(profile)
-
-        # Agent persona (bounded, evolving)
-        agent_persona = self.vault.get_agent_snapshot()
-        if agent_persona:
-            parts.append(agent_persona)
-
-        # Top workspace facts (general context).
-        # Use get_recent_facts() instead of a semantic_search probe, because the fixed
-        # query "important context" would skew which facts surface here.
-        # Expected signature: vault.get_recent_facts(collection="core_memory", limit=8) -> list[str]
-        try:
-            if hasattr(self.vault, "get_recent_facts"):
-                top_fact_texts: list[str] = self.vault.get_recent_facts(
-                    collection="core_memory", limit=8
-                )
-            else:
-                # Fallback for vaults that don't implement get_recent_facts().
-                raw_facts = self.vault.semantic_search("important context", top_k=8)
-                top_fact_texts = [
-                    f.get("raw_content", "") for f in raw_facts if f.get("raw_content")
-                ]
-            if top_fact_texts:
-                lines = [f"- {t}" for t in top_fact_texts if t]
-                parts.append("## Known Context\n" + "\n".join(lines))  # prose: ignore
-        except Exception:
-            # Log vault recall failures instead of dropping them silently.
-            logger.warning(
-                "_build_frozen_snapshot: get_recent_facts failed; "
-                "workspace context will be absent this turn",
-                exc_info=True,
-            )
-
-        if not parts:
+        body = self._memory_provider.read_memory_snapshot()
+        if not body:
             return ""
 
         # prose: off
-        return (
-            "\n\n--- LONG-TERM MEMORY (frozen at session start) ---\n" + "\n\n".join(parts) + "\n"
-        )
+        return "\n\n--- LONG-TERM MEMORY (frozen at session start) ---\n" + body + "\n"
         # prose: on
 
     # ==========================================
@@ -1244,9 +1191,9 @@ class AgentSession:
         in docs/DECISIONS.md).
         """
         results: list[dict] = []
-        if self.vault:
+        if self.vault or self._memory_provider is not None:
             try:
-                results = self.vault.semantic_search(query, top_k=5)
+                results = self.search_memory(query, top_k=5)
             except Exception:
                 # Log prefetch recall failures instead of swallowing them.
                 logger.warning(
@@ -1257,7 +1204,7 @@ class AgentSession:
                 results = []
 
             # Episodic recall merged in-place; dedup by id.
-            if self._episodic_top_k > 0:
+            if self.vault and self._episodic_top_k > 0:
                 try:
                     episodic = self.vault.search_episodic(query, top_k=self._episodic_top_k)
                     if episodic:
@@ -1470,7 +1417,7 @@ class AgentSession:
             # single-tenant constraint" in docs/DECISIONS.md). Before supporting a 2nd
             # principal/tenant, plumb the authenticated principal → account_id into BOTH
             # MemoryVault construction AND the ProcessSharedServices fingerprint (see the
-            # account namespacing notes in the src/hachi/core/memory_vault.py docstring and
+            # account namespacing notes in the src/hachi/core/memory/_vault.py docstring and
             # SECURITY.md "Trust model").
             principal="session",
             surface=surface,
@@ -1523,8 +1470,10 @@ class AgentSession:
             )
 
     def _persist_suspended_run_if_any(self, *, turn_id: str) -> None:
-        """If the turn ended by ``core_suspend_workflow``, record a durable WAITING run and
-        arm its wait condition. This is the producer half of the durable-run subsystem.
+        """Record a durable WAITING run when the turn ended by ``core_suspend_workflow``.
+
+        It also arms the run's wait condition. This is the producer half of the
+        durable-run subsystem.
 
         Without it, the loop's ``[WORKFLOW SUSPENDED]`` string would be the only trace and
         the structured wait condition would be lost, so no ``RunState(WAITING)`` would exist
@@ -1628,10 +1577,10 @@ class AgentSession:
         #    Prefetch includes both semantic + episodic recall so the turn path
         #    is non-blocking on turns 2+.  Turn 1 falls back to inline for both.
         recalled = self._pop_prefetch()
-        if not recalled and self.vault:
+        if not recalled and (self.vault or self._memory_provider is not None):
             # Turn 1 (no prefetch available yet): run semantic + episodic inline.
             try:
-                recalled = self.vault.semantic_search(user_input, top_k=5)
+                recalled = self.search_memory(user_input, top_k=5)
             except Exception:
                 # Log synchronous recall failures instead of swallowing them.
                 logger.warning(
@@ -1640,7 +1589,7 @@ class AgentSession:
                     exc_info=True,
                 )
                 recalled = []
-            if self._episodic_top_k > 0:
+            if self.vault and self._episodic_top_k > 0:
                 try:
                     episodic = self.vault.search_episodic(user_input, top_k=self._episodic_top_k)
                     if episodic:
@@ -1671,7 +1620,7 @@ class AgentSession:
         #     broad try/except so a graph failure never breaks a turn.
         if self._graph_recall:
             try:
-                from hachi.core.graph_recall import build_graph_recall_section
+                from hachi.core.memory import build_graph_recall_section
                 from hachi.core.paths import get_hachi_paths
 
                 _graph_section = build_graph_recall_section(
@@ -2612,8 +2561,7 @@ def boot_agent(
     on_permission_request: Callable[[PermissionRequest], PermissionDecision] | None = None,
     resume_session_id: str | None = None,
 ) -> AgentSession:
-    """
-    Factory function to initialize and boot the Hachi agent.
+    """Factory function to initialize and boot the Hachi agent.
 
     Boot Sequence:
         0. Load device permissions (PermissionGate)
@@ -2628,6 +2576,10 @@ def boot_agent(
 
     Args:
         on_event: Optional callback for real-time UI event rendering.
+        on_permission_request: Optional callback that decides permission requests,
+            for example by asking the user.
+        resume_session_id: The id of a persisted session whose history the new
+            session starts from, or None for a fresh session.
 
     Returns:
         An active AgentSession ready to receive user input.
@@ -3092,7 +3044,7 @@ def boot_agent(
     memory.set_vault(vault)
 
     # The fts5_only backend forces graph=True (files are canonical; no Chroma needed)
-    from hachi.core.memory_provider import FTS5MemoryProvider
+    from hachi.core.memory import FTS5MemoryProvider
 
     _is_fts5_only = isinstance(_provider, FTS5MemoryProvider)
     _use_graph = _memory_settings.graph or _is_fts5_only
@@ -3110,7 +3062,7 @@ def boot_agent(
                 _provider.attach_graph_index(_graph_index)
         else:
             try:
-                from hachi.core.memory_index import MemoryIndex
+                from hachi.core.memory import MemoryIndex
 
                 _paths = get_hachi_paths()
                 _graph_index = MemoryIndex(
@@ -3139,7 +3091,7 @@ def boot_agent(
                 _provider.attach_memory_writer(_shared.memory_writer)
         else:
             try:
-                from hachi.core.memory_writer import MemoryWriter
+                from hachi.core.memory import MemoryWriter
 
                 _paths = get_hachi_paths()
                 _memory_writer = MemoryWriter(
@@ -3209,6 +3161,7 @@ def boot_agent(
             router=_model_router,
             provider_registry=_provider_registry,
             session_llm=client,
+            memory_provider=_provider if _is_fts5_only else None,
         )
 
     TOOL_SPECS: list[ToolSpec] = [
@@ -3316,9 +3269,7 @@ def boot_agent(
         ),
         ToolSpec(
             name="memory",
-            register_fn=lambda d: register_memory_tools(
-                d.tool_registry, d.vault, job_queue=d.job_queue
-            ),
+            register_fn=register_memory_tool_set,
         ),
         ToolSpec(
             name="session",
@@ -3538,6 +3489,7 @@ def boot_agent(
     session._episodic_top_k = _memory_settings.episodic_top_k
     # Stage-C: graph recall enabled flag from memory settings (default True).
     session._graph_recall = _memory_settings.graph_recall
+    session.set_memory_provider(_provider)
     # Activate the durable title job path when the flag is on.
     if _jobs_cfg.durable_handlers:
         session._durable_title = True

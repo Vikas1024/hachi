@@ -1,5 +1,4 @@
-"""
-Hachi Long-Term Vector Memory Vault
+"""Hachi's long-term vector memory vault, on ChromaDB.
 
 Dual-collection architecture:
   - core_memory:   Workspace facts with configurable soft cap (default 1000 entries).
@@ -51,6 +50,7 @@ from typing import TYPE_CHECKING, Any
 
 from hachi.core.memory_guard import scan as guard_scan
 from hachi.core.paths import get_hachi_paths
+from hachi.core.vector_distance import collection_space, cosine_distance
 
 if TYPE_CHECKING:
     import chromadb as _chromadb_types  # noqa: F401 (type hints only, never imported at runtime)
@@ -65,8 +65,9 @@ _DEFAULT_ACCOUNT = "default"
 # ---------------------------------------------------------------------------
 # Similarity threshold for recall.
 #
-# ChromaDB's default embedding function uses cosine distance, returned as the
-# "distances" key in query results.  Cosine distance ranges [0, 2]:
+# The threshold is a cosine distance.  The collections use ChromaDB's default space,
+# squared L2, so _query_collection converts what ChromaDB returns before comparing
+# (vector_distance.cosine_distance, BB-136).  Cosine distance ranges [0, 2]:
 #   0.0  = identical vectors
 #   1.0  = orthogonal (no similarity)
 #   2.0  = opposite vectors
@@ -328,12 +329,12 @@ def _get_llm_client() -> Any:
 # _vault_factory (orchestrator.boot_agent's unconditional
 # `_job_registry.register("extract_fact", handle_extract_fact)`), so the
 # no-factory branch of build_job_context() must resolve a real vault here.
-# Before this function existed, `from hachi.core.memory_vault import
+# Before this function existed, `from hachi.core.memory._vault import
 # get_memory_vault` raised ImportError, which was silently swallowed by a bare
 # `except Exception: logger.debug(...)`, making auto-memory a permanent no-op
 # for every user.  See docs/bug-bank.md BB-40.
 #
-# NOTE on layering: this module (hachi.core.memory_vault) must NOT import
+# NOTE on layering: this module (hachi.core.memory._vault) must NOT import
 # hachi.gateway (the import-linter "engine must not import the gateway
 # service" contract forbids it and has no ignore entry for this module).
 # Preferring the process-shared vault (to avoid opening a second ChromaDB
@@ -995,8 +996,11 @@ class MemoryVault:
             documents = results["documents"][0]
             ids = results["ids"][0]
             metadatas = results["metadatas"][0] if results.get("metadatas") else []
-            # Read distances so we can filter below.
-            distances: list[float] = results["distances"][0] if results.get("distances") else []
+            # Read distances as cosine distance, whatever space the collection uses,
+            # so the threshold and decay mean what they say (BB-136).
+            space = collection_space(collection)
+            raw_distances = results["distances"][0] if results.get("distances") else []
+            distances: list[float] = [cosine_distance(d, space) for d in raw_distances]
 
             for i, doc in enumerate(documents):
                 # Drop results that are too dissimilar to the query.
@@ -1151,7 +1155,7 @@ class MemoryVault:
             return _redact_results(chroma_results)
 
         try:
-            from hachi.core.memory_index import rrf_merge
+            from hachi.core.memory._index import rrf_merge
 
             graph_results = self._graph_index.search(query, top_k=top_k)
             merged = rrf_merge(chroma_results, graph_results, top_k=top_k)

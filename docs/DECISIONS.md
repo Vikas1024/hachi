@@ -264,7 +264,7 @@ Per-lane landed changes and their own test counts:
 | Conversation UI | `Markdown.tsx`, `conversation.tsx`, `chat.ts`, `store.ts` | 24 (Markdown) |
 | Integrations/Spend UI | `integrations.tsx/.ts`, `SpendSection.tsx`, `ProviderSettings.tsx`, `types.ts` | 24 |
 | Voice | `voice.py`, `speech.py`, `voice_endpoints.py`, `ContinuousVoice.tsx`, `voice.ts` | 9 + 4 |
-| Memory | `memory_vault.py`, `memory.py`, `memory_tools.py` | 20 |
+| Memory | `memory/_vault.py`, `memory/_session.py`, `memory_tools.py` | 20 |
 | Governance | `config_loader.py`, `og_engine/engine.py`, `og_history.py` (new), docs, `settings.example.toml`, `.gitignore` | 16 |
 | Creds/env | `connector_registry.py`, `oauth_flow.py` | 17 |
 | Gateway core | `orchestrator.py`, `fastapi_app.py`, `control_plane.py` | 16 |
@@ -272,7 +272,7 @@ Per-lane landed changes and their own test counts:
 | CLI (wave 2) | `cli/main.py` | 32 |
 
 Cross-cutting glue done by Opus:
-- Memory config keys wired end-to-end: `MemorySettings.recall_distance_max` / `core_memory_max_entries` (`settings.py`) → `ChromaMemoryProvider.initialize(...)` (`memory_provider.py`) → vault construction (`orchestrator.py`).
+- Memory config keys wired end-to-end: `MemorySettings.recall_distance_max` / `core_memory_max_entries` (`settings.py`) → `ChromaMemoryProvider.initialize(...)` (`memory/_provider.py`) → vault construction (`orchestrator.py`).
   Without this the keys would be "read by nothing" (the anti-pattern the `LimitsSettings` docstring explicitly warns about).
 - Seam gap in Issue 5: `fallback_active` added to the `GET /integrations` Tavily entry (the UI reads it there; the lane had only put it on the POST-credentials response).
   `fastapi_app.py::get_integrations`.
@@ -666,7 +666,7 @@ On provider failover or resume the model received the useless placeholder instea
 
 Changed.
 
-- `src/hachi/core/memory.py` (3 logical edits):
+- `src/hachi/core/memory/_session.py` (3 logical edits):
   1. Added `import threading` to the import block.
   2. Added `self._history_lock: threading.Lock = threading.Lock()` in `__init__` with a comment explaining the concurrency contract.
   3. Wrapped `self._history = anchor + [checkpoint] + recent` in `_sliding_window_compact` with `with self._history_lock:` (tiny critical section: a single list assignment).
@@ -695,9 +695,9 @@ Without it, every resumed session or provider failover sees only the opaque plac
 Verify.
 ```
 uv run pytest tests/test_compaction_summary_applyback.py tests/test_conversation_memory.py tests/test_memory_tools_queue.py tests/test_p2_02_job_queue.py tests/test_g3_compaction.py tests/test_memory_fixes.py -q
-uv run ruff check src/hachi/core/memory.py tests/test_compaction_summary_applyback.py
-uv run ruff format --check src/hachi/core/memory.py tests/test_compaction_summary_applyback.py
-uv run mypy src/hachi/core/memory.py --ignore-missing-imports  # 16 errors before, 16 errors after
+uv run ruff check src/hachi/core/memory/_session.py tests/test_compaction_summary_applyback.py
+uv run ruff format --check src/hachi/core/memory/_session.py tests/test_compaction_summary_applyback.py
+uv run mypy src/hachi/core/memory/_session.py --ignore-missing-imports  # 16 errors before, 16 errors after
 ```
 
 Results (2026-06-24): 4/4 new tests pass; 231/231 memory+compact+job tests pass; ruff check + format clean; mypy 16→16 (no regression).
@@ -705,13 +705,13 @@ Results (2026-06-24): 4/4 new tests pass; 231/231 memory+compact+job tests pass;
 ### Durable fact-extraction
 
 Found.
-`MemoryManager.sync_turn()` in `memory.py` enqueued fact-extraction jobs with `func=extraction_func, args=(combined,)`: a closure over the live `self` (vault, LLM client, memory_writer).
+`MemoryManager.sync_turn()` in `memory/_session.py` enqueued fact-extraction jobs with `func=extraction_func, args=(combined,)`: a closure over the live `self` (vault, LLM client, memory_writer).
 The SQLiteJobQueue `_recover_running()` logic in `queue.py` explicitly discards orphaned func-only jobs on restart: any extraction job in-flight at process death is silently dropped.
 `handle_extract_fact` in `job_handlers.py` existed as a stub seam and performed no actual extraction.
 `JobContext.llm_client` and `JobContext.memory_writer` fields were absent.
 
 Changed.
-1. `src/hachi/core/memory.py`: added module-level `extract_facts(text, *, vault, llm_client, memory_writer=None, session_id="") -> str` containing the shared extraction core (flat JSON-bucket path and typed tool-call path).
+1. `src/hachi/core/memory/_session.py`: added module-level `extract_facts(text, *, vault, llm_client, memory_writer=None, session_id="") -> str` containing the shared extraction core (flat JSON-bucket path and typed tool-call path).
    Both `_run_fact_extraction` and `_run_typed_extraction` now delegate to it.
    `sync_turn` with a queue now enqueues `Job(handler_name="extract_fact", payload={"session_id": str, "text": str, "typed": bool})`, with no `func=` and no closures.
 
@@ -745,9 +745,9 @@ The handler calls `extract_facts` once inside a single try/except.
 Verify.
 ```
 PYTHONPATH=src uv run --with pytest --no-project pytest tests/test_durable_fact_extraction.py tests/test_memory_tools_queue.py tests/test_p2_02_job_queue.py tests/test_conversation_memory.py tests/test_durable_store.py tests/test_durable_waits.py tests/test_job_queue.py tests/test_memory_fixes.py tests/test_memory_loud_failures.py tests/test_memory_reliability.py -q
-uv run ruff check src/hachi/core/memory.py src/hachi/core/runtime/job_handlers.py tests/test_durable_fact_extraction.py tests/test_memory_tools_queue.py
-uv run ruff format --check src/hachi/core/memory.py src/hachi/core/runtime/job_handlers.py tests/test_durable_fact_extraction.py tests/test_memory_tools_queue.py
-uv run mypy src/hachi/core/memory.py src/hachi/core/runtime/job_handlers.py --ignore-missing-imports
+uv run ruff check src/hachi/core/memory/_session.py src/hachi/core/runtime/job_handlers.py tests/test_durable_fact_extraction.py tests/test_memory_tools_queue.py
+uv run ruff format --check src/hachi/core/memory/_session.py src/hachi/core/runtime/job_handlers.py tests/test_durable_fact_extraction.py tests/test_memory_tools_queue.py
+uv run mypy src/hachi/core/memory/_session.py src/hachi/core/runtime/job_handlers.py --ignore-missing-imports
 ```
 
 Results (2026-06-24): 120/120 tests pass; ruff check + format clean; mypy before=18 errors (16+2), after=15 (13+2), a net improvement of 3 (refactored methods removed some pre-existing errors).
@@ -834,7 +834,7 @@ No onboarding-wizard changes were in scope.
 
 Changed.
 
-- `src/hachi/core/user_profile.py`: new module; zero additions to existing files:
+- `src/hachi/core/memory/_user_profile.py`: new module; zero additions to existing files:
   - `PROFILE_CATEGORIES = frozenset({"identity","preferences","routines","knowledge"})`: the four profile schema buckets.
   - `_resolve_read_category(vault_category)`: maps old vault categories (name→identity, preference→preferences, habit→routines, relationship→knowledge, …) so existing entries surface correctly under the new schema without a migration.
   - `CorrectionLog`: durable, append-only SQLite store backed by a `profile_corrections` table in the existing `sessions.db` file.
@@ -873,9 +873,9 @@ Deferred (out-of-scope follow-ups).
 Verify.
 ```
 PYTHONPATH=src uv run --with pytest --no-project pytest tests/test_user_profile_store.py tests/test_memory_tools_queue.py tests/test_conversation_memory.py -q
-uv run ruff check src/hachi/core/user_profile.py src/hachi/tools/memory_tools.py tests/test_user_profile_store.py
-uv run ruff format --check src/hachi/core/user_profile.py src/hachi/tools/memory_tools.py tests/test_user_profile_store.py
-uv run mypy src/hachi/core/user_profile.py src/hachi/tools/memory_tools.py --ignore-missing-imports
+uv run ruff check src/hachi/core/memory/_user_profile.py src/hachi/tools/memory_tools.py tests/test_user_profile_store.py
+uv run ruff format --check src/hachi/core/memory/_user_profile.py src/hachi/tools/memory_tools.py tests/test_user_profile_store.py
+uv run mypy src/hachi/core/memory/_user_profile.py src/hachi/tools/memory_tools.py --ignore-missing-imports
 ```
 
 ### Document the single-tenant constraint
@@ -892,7 +892,7 @@ Changed (action a only: documentation + comment seams; NO behavioral change).
 - `README.md`: Added a prominent "Security model / single-tenant" subsection (before the Configuration section) stating that Hachi is a single-operator product, that ChromaDB collections are shared per-install, that `account_id` namespacing exists but is unplumbed, and explicitly warning against adding a second principal without wiring `account_id` first.
 - `SECURITY.md`: Added a "Trust model" section (before "Security Architecture Notes") with the same constraint, the explicit do-not-add-second-user warning, the two required wiring steps (`MemoryVault` constructor + `ProcessSharedServices` fingerprint), and a reference to the vault `account_id` seam (account namespacing).
 - `src/hachi/gateway/orchestrator.py`: Extended the `principal="session"` comment with a SINGLE-TENANT block explaining the unplumbed state and what must be done before a second principal is added, so a future developer wiring multi-tenant sees the warning at the code.
-- `src/hachi/core/memory_vault.py` (`__init__`): Added a SINGLE-TENANT comment block before the `resolved_account` assignment (the exact construction site where `account_id` would be wired), with the same warning and cross-references.
+- `src/hachi/core/memory/_vault.py` (`__init__`): Added a SINGLE-TENANT comment block before the `resolved_account` assignment (the exact construction site where `account_id` would be wired), with the same warning and cross-references.
 
 Why.
 The guard rails for the account_id seam exist in the vault but are invisible to a developer who only reads the boot path.
@@ -904,8 +904,8 @@ This is non-trivial and out of scope for the current hardening pass.
 
 Verify.
 ```
-uv run ruff check src/hachi/gateway/orchestrator.py src/hachi/core/memory_vault.py
-uv run mypy src/hachi/gateway/orchestrator.py src/hachi/core/memory_vault.py --ignore-missing-imports
+uv run ruff check src/hachi/gateway/orchestrator.py src/hachi/core/memory/_vault.py
+uv run mypy src/hachi/gateway/orchestrator.py src/hachi/core/memory/_vault.py --ignore-missing-imports
 PYTHONPATH=src uv run --with pytest --no-project pytest tests/test_memory_vault.py -q
 ```
 
@@ -919,7 +919,7 @@ This produced a hard "prompt too long" 400 from Anthropic instead of graceful co
 Changed.
 
 *Files changed:*
-- `src/hachi/core/memory.py`: token-budget implementation
+- `src/hachi/core/memory/_session.py`: token-budget implementation
 - `tests/test_token_window_management.py`: 12 new tests (all green)
 
 *Changes:*
@@ -960,11 +960,11 @@ PYTHONPATH=src uv run --with pytest --no-project pytest \
     tests/test_g3_compaction.py -q
 # → 37 passed
 
-uv run ruff check src/hachi/core/memory.py tests/test_token_window_management.py
-uv run ruff format --check src/hachi/core/memory.py tests/test_token_window_management.py
+uv run ruff check src/hachi/core/memory/_session.py tests/test_token_window_management.py
+uv run ruff format --check src/hachi/core/memory/_session.py tests/test_token_window_management.py
 # → All checks passed / 2 files already formatted
 
-uv run mypy src/hachi/core/memory.py --ignore-missing-imports
+uv run mypy src/hachi/core/memory/_session.py --ignore-missing-imports
 # → 11 errors (baseline was 13, net improvement of 2)
 ```
 
@@ -1236,7 +1236,7 @@ Why / design choices:
 
 - Real `SessionStore(db_path=str(tmp_path / "…"))` with `start_session()` + `flush_sync()` before every read, matching the pattern already established in the session_store tests.
 
-- History inspection via `mm.history` (the public `@property` in `memory.py`), which returns `self._history`, the exact list extended by `seed_history`.
+- History inspection via `mm.history` (the public `@property` in `memory/_session.py`), which returns `self._history`, the exact list extended by `seed_history`.
 
 - `seed_history` nuances accommodated:
   1. It uses `extend()`, not prepend, so pre-existing history comes BEFORE resumed messages (locked in by `TestSeedHistoryNuances::test_seed_history_appends_not_prepends`).
@@ -1271,22 +1271,22 @@ New file `tests/test_perf_regression.py`: 13 deterministic structural tests, zer
 Four test classes:
 
 - `TestCompactionPassBound` (2 tests): spies on `_generate_structured_summary` via a call-through wrapper and asserts `call_count <= 3` even when `max_active_tokens=1` (every pass still over budget).
-  Seam: the `_MAX_COMPACT_PASSES = 3` local constant and the `for _pass in range(_MAX_COMPACT_PASSES):` loop in `memory.py`.
+  Seam: the `_MAX_COMPACT_PASSES = 3` local constant and the `for _pass in range(_MAX_COMPACT_PASSES):` loop in `memory/_session.py`.
 
 - `TestCompactionPerTurnWorkBounded` (2 tests): spies on `_sliding_window_compact` itself and asserts (a) adding one overflow message triggers at most one compaction call, and (b) 20 sequential `add_message` calls trigger at most 20 compaction calls total (linear, not O(N²)).
-  Seam: `add_message()` and its compaction trigger in `memory.py`.
+  Seam: `add_message()` and its compaction trigger in `memory/_session.py`.
 
 - `TestHistoryBoundedAfterManyAdds` (2 tests): after 100 `add_message` calls, token estimate stays under `2 × budget` (generous tolerance for the post-append measurement window) and message count stays within `max_active_messages + 4`.
   Locks in the "cliff removed" behavior.
   No spy needed; asserts directly on `estimate_token_count()` and `len(_history)`.
 
 - `TestRecallBoundedTopK` (4 tests): uses `_FakeCollection.query_calls` (recording spy baked into the fake) to assert `n_results == top_k` for `semantic_search(top_k=5)`, `search_user_profile(top_k=10)`, and a custom `top_k=3` call.
-  Seam: `collection.query(n_results=top_k, ...)` in `memory_vault.py`.
+  Seam: `collection.query(n_results=top_k, ...)` in `memory/_vault.py`.
   A fourth test asserts `n_results` is never `None` for any recorded call.
 
 - `TestVaultLazyInit` (3 tests): asserts `_chroma_client is None` after `__init__`, all `_collections` slots are `None` after `__init__`, and `PersistentClient` is never called during `__init__`.
   Uses `patch.dict(sys.modules, {"chromadb": mock_chroma, ...})`, the same pattern as `test_g3_vault_lazy.py`.
-  Seam: `self._chroma_client: Any = None` and the `_collections` dict in `MemoryVault.__init__` (`memory_vault.py`).
+  Seam: `self._chroma_client: Any = None` and the `_collections` dict in `MemoryVault.__init__` (`memory/_vault.py`).
 
 Why structural, not wall-clock.
 Wall-clock threshold tests are muted or skipped in CI within weeks (flaky on runner variance).
@@ -1718,7 +1718,7 @@ Design (implemented exactly).
 1. New ChromaDB collection `episodic_memory` added to `_COLLECTION_SPECS` with lazy init (same pattern as `delegation_log`, `user_profile`, etc.).
    Existing `_FakeCollection` tests that bypass `__init__` are unaffected because they only touch collections they explicitly declare.
 
-2. Capture: `build_episode_summary(interactions, *, max_chars=1500)` in `memory.py`: a pure, deterministic, zero-cost function (no LLM call).
+2. Capture: `build_episode_summary(interactions, *, max_chars=1500)` in `memory/_session.py`: a pure, deterministic, zero-cost function (no LLM call).
    Produces a header line + a bulleted list of per-turn `user_input` (truncated to 120 chars) → `agent_output` head → tool names.
    Length-capped at `max_chars` with a graceful truncation note.
    Returns `""` for empty lists (caller skips the vault write).
@@ -1750,8 +1750,8 @@ Invariants preserved.
 Files changed.
 | File | Change |
 |------|--------|
-| `src/hachi/core/memory_vault.py` | Add `episodic_memory` to `_COLLECTION_SPECS`; add `episodic_collection` lazy property; add `upsert_episode()` + `search_episodic()`; fix `search_delegations` to call `_redact_results()` |
-| `src/hachi/core/memory.py` | Add `build_episode_summary()` pure function (module level) |
+| `src/hachi/core/memory/_vault.py` | Add `episodic_memory` to `_COLLECTION_SPECS`; add `episodic_collection` lazy property; add `upsert_episode()` + `search_episodic()`; fix `search_delegations` to call `_redact_results()` |
+| `src/hachi/core/memory/_session.py` | Add `build_episode_summary()` pure function (module level) |
 | `src/hachi/core/settings.py` | Add `episodic_top_k: int = 3` to `MemorySettings` |
 | `src/hachi/gateway/orchestrator.py` | Add `self._episodic_top_k = 3` in `__init__`; wire episodic recall in turn start; wire episodic capture in `shutdown()`; set `session._episodic_top_k = _memory_settings.episodic_top_k` in `boot_agent` |
 | `tests/test_episodic_memory.py` | New: 19 tests covering `build_episode_summary`, round-trip upsert/search, redaction, top_k=0 guard, idempotency, search_delegations redaction (Part D) |
@@ -1767,10 +1767,10 @@ Verification.
 uv run pytest tests/test_episodic_memory.py tests/test_memory_fixes.py tests/test_memory_vault_close.py tests/test_memory_provider.py -q
 # 61 passed in 8.92s
 
-uv run ruff check src/hachi/core/memory_vault.py src/hachi/core/memory.py src/hachi/core/settings.py src/hachi/gateway/orchestrator.py tests/test_episodic_memory.py
+uv run ruff check src/hachi/core/memory/_vault.py src/hachi/core/memory/_session.py src/hachi/core/settings.py src/hachi/gateway/orchestrator.py tests/test_episodic_memory.py
 # All checks passed!
 
-uv run mypy src/hachi/core/memory_vault.py src/hachi/core/settings.py --ignore-missing-imports
+uv run mypy src/hachi/core/memory/_vault.py src/hachi/core/settings.py --ignore-missing-imports
 # Success: no issues found in 2 source files
 
 uv run python -m mypy --config-file mypy-strict-gate.ini
@@ -1821,17 +1821,17 @@ Decay is not applied and the recent-facts contract (unbiased recency access) is 
 Safety wrapping: the decay sort is wrapped in `try/except Exception`; any bug in `_decay_score` or the sort falls back to the undecayed relevance order and logs at DEBUG.
 `_decay_score` itself is a total, exception-free pure function: unparseable/missing/empty timestamps return `distance` unchanged; naive timestamps are assumed UTC (no tz-error); extreme ages (underflow of `0.5**N`) are guarded by `max(recency_decay, 1e-9)`.
 
-Strict mypy gate: `memory_provider.py` and `settings.py` are in `mypy-strict-gate.ini`.
+Strict mypy gate: `memory/_provider.py` and `settings.py` are in `mypy-strict-gate.ini`.
 Both remain at 0 errors after this change.
-`memory_vault.py` is advisory and also clean.
+`memory/_vault.py` is advisory and also clean.
 
 ### Files changed
 
 | File | Change |
 |------|--------|
-| `src/hachi/core/memory_vault.py` | Add `_DECAY_OVERFETCH`, `_DECAY_OVERFETCH_CAP` constants; add `_decay_score()` module-level pure function; add `decay_half_life_days` param to `__init__`; add `apply_decay` param to `_query_collection` with over-fetch and try/except-wrapped re-rank; add `apply_decay=False` to `search_user_profile` call |
+| `src/hachi/core/memory/_vault.py` | Add `_DECAY_OVERFETCH`, `_DECAY_OVERFETCH_CAP` constants; add `_decay_score()` module-level pure function; add `decay_half_life_days` param to `__init__`; add `apply_decay` param to `_query_collection` with over-fetch and try/except-wrapped re-rank; add `apply_decay=False` to `search_user_profile` call |
 | `src/hachi/core/settings.py` | Add `decay_half_life_days: float | None = None` to `MemorySettings` |
-| `src/hachi/core/memory_provider.py` | Add `decay_half_life_days: float | None = None` kwarg to `ChromaMemoryProvider.initialize()`; thread it into `_kwargs` |
+| `src/hachi/core/memory/_provider.py` | Add `decay_half_life_days: float | None = None` kwarg to `ChromaMemoryProvider.initialize()`; thread it into `_kwargs` |
 | `src/hachi/gateway/orchestrator.py` | Pass `decay_half_life_days=_memory_settings.decay_half_life_days` in the `ChromaMemoryProvider.initialize()` call in `boot_agent` |
 | `tests/test_memory_decay.py` | New: 20 tests covering `_decay_score` unit (age-0, half-life, unparseable, empty, Unknown-Date, distance-0, extreme-age, monotonicity, naive-ts, future-ts, half-life-0-guard), re-rank order flip via `_query_collection` and `semantic_search`, over-fetch+truncate, user_profile not-decayed, distance-gate-precedes-decay, default-off parity, recent-facts contract |
 
@@ -1847,7 +1847,7 @@ python -m pytest tests/test_memory_decay.py tests/test_episodic_memory.py tests/
 python -m mypy --config-file mypy-strict-gate.ini
 # Success: no issues found in 36 source files
 
-python -m ruff check src/hachi/core/memory_vault.py src/hachi/core/memory_provider.py src/hachi/core/settings.py src/hachi/gateway/orchestrator.py tests/test_memory_decay.py
+python -m ruff check src/hachi/core/memory/_vault.py src/hachi/core/memory/_provider.py src/hachi/core/settings.py src/hachi/gateway/orchestrator.py tests/test_memory_decay.py
 # All checks passed!
 ```
 
@@ -2009,11 +2009,11 @@ Completes the migration to the bus as the event path with the full suite as the 
 
 ### Knowledge-graph memory (`0518255`)
 Found.
-`memory_graph.py` (≤2-hop typed-edge expansion + supersession) was complete but had NO caller.
+`memory/_graph.py` (≤2-hop typed-edge expansion + supersession) was complete but had NO caller.
 The edge data already exists and is fresh: MemoryManager's typed extraction writes nodes WITH `->[:key=value]` edges to `.og` files via MemoryWriter on the normal write path, so graph recall reads them with ZERO new billed calls.
 (The vault→.og *exporter* writes no edges, a red herring; the *typed writer* does.)
 Decided.
-New `core/graph_recall.py::build_graph_recall_section` (pure helper), wired in `orchestrator._chat_impl_inner` step 3b to APPEND a `[Related memory (graph)]` section to the semantic recall block: additive (never replaces the floor), `[memory] graph_recall` flag (default True), broad try/except (a recall enhancement must never break a turn), degrades to "" without edges.
+New `core/memory/_graph_recall.py::build_graph_recall_section` (pure helper), wired in `orchestrator._chat_impl_inner` step 3b to APPEND a `[Related memory (graph)]` section to the semantic recall block: additive (never replaces the floor), `[memory] graph_recall` flag (default True), broad try/except (a recall enhancement must never break a turn), degrades to "" without edges.
 Perf: process-LRU keyed `(memory_dir, max .og mtime_ns)` so the rglob+parse runs only on actual file change, not every turn (stat-only probe).
 Why.
 Structured graph traversal (project→tasks, causal chains, supersession) on top of flat semantic recall, free and safe, gated by the full suite.
@@ -2372,3 +2372,107 @@ Issue #238 tracks the steps.
 This change adds the standard and the ADRs.
 The next adds the checks and their baselines: the new ruff rule groups, the file size limit, the environment variable check, strict mypy on touched files, test coverage, and Biome for the frontend.
 After that, one cleanup issue per area, and the stack moves (chromadb to an optional extra, React 19, Python 3.12 as the minimum, and the `/api/v1` routes after #206).
+
+## Check the code standard against each change's merge base (2026-12-04)
+
+Found.
+The code standard applies with a ratchet, and the plan was to record existing violations in baseline files.
+A baseline per file and function would hold thousands of entries (2,556 findings from the added ruff groups alone, in 201 files) and would need updating with every cleanup.
+
+Decided.
+`scripts/check_standard.py` compares each changed file with its version at the merge base, the way `scripts/check_docstrings.py` already selects files.
+The code before the change is the baseline, so there is no file to maintain, and a cleanup tightens the check for every later change by itself.
+It checks file size, function size and complexity, the added ruff groups, environment reads outside the settings layer, and whether touched files are in the strict mypy gate.
+Findings that move with code between changed files still count as existing, renames are followed, and import-only changes don't count as touches, so cleanups that move code pass.
+`read_env` in `hachi.core.config_loader` is the one place for reading a variable outside the settings models.
+The relaxed thresholds in `[tool.ruff.lint.pylint]` are gone, so ruff's defaults apply everywhere.
+
+Why.
+A check that needs no upkeep stays correct, and contributors see findings only for code they changed.
+The check runs where the docstring check runs: blocking in pre-commit and in CI on pull requests, and advisory in preflight, whose `origin/main` may be stale.
+
+## Format the web UI once, then check lint with the ratchet (2026-12-04)
+
+Found.
+ADR-0006 names Biome for the frontend, which had no linter or formatter.
+The code had no consistent style: formatting with any settings changed nearly every file, about 9,800 lines in 126 of 127 files with the closest match (single quotes and semicolons).
+Biome's recommended lint rules report 516 findings, many of them real, such as buttons without a `type`, array indexes as keys, unused imports, and explicit `any`.
+
+Decided.
+The frontend is formatted once, in a commit that changes nothing else and is listed in `.git-blame-ignore-revs`, and CI then fails on any unformatted frontend file.
+Lint findings use the same ratchet as Python: `scripts/check_standard.py --part frontend` compares Biome's counts per rule with the merge base, and the existing findings are cleaned up area by area.
+The size check measures the old version of a file after formatting, so formatting a file isn't counted as growth.
+`.gitattributes` checks frontend sources out with LF on every platform, because Biome writes LF.
+
+Why.
+Formatting on touch would have mixed large formatting diffs into frontend pull requests for a long time.
+One formatting commit keeps every later diff about its real change, and `git blame` skips it.
+
+## Run the tests in CI again, on Linux, with a coverage floor (2026-12-04)
+
+Found.
+CI has run no tests since the test matrix was removed on 2026-11-23 to save runner time, and the test step in preflight became advisory to match.
+The code standard asks for a coverage floor that only goes up, which can only hold where the tests block.
+The suite passes with `--import-mode=importlib` (4,768 passed, 26 skipped), which the mirrored unit test layout needs, and line coverage over `src/hachi` is 77%.
+
+Decided.
+This partly reverses the 2026-11-23 decision.
+A single `test` job runs the suite on Linux with `pytest --cov`, and fails below the floor in `[tool.coverage.report]` in `pyproject.toml`.
+Tests on macOS and Windows stay local, and the benchmark job stays removed.
+The test step in `scripts/preflight.py` blocks again, with the same floor, so the local gate and CI agree (BB-99).
+The frontend job also runs Vitest, which takes seconds.
+The suite runs with `--import-mode=importlib`, and `pytest-cov` is a dev dependency.
+
+Why.
+One Linux job costs a few minutes per pull request, a fraction of the three-platform matrix.
+It brings back the one check that caught the keyless-boot bug (BB-96), since CI has no provider key, and it makes the coverage floor enforceable.
+
+## Make chromadb optional, on the way to SQLite memory (2026-12-05) (ADR)
+
+Found.
+The chromadb package was a dependency of every install, though Hachi uses it only for semantic memory, skill ranking by embedding, and attachment search, all loaded lazily.
+It brings in 54 packages Hachi doesn't otherwise need, and version 1.5.9, the newest, has two critical and two high advisories with no fix.
+
+Decided.
+[ADR-0009](architecture/adr/0009-store-memory-in-sqlite.md) moves long-lived memory to SQLite: the `.og` memory files stay the source of truth, and one SQLite index holds FTS5 keywords and `sqlite-vec` vectors.
+As its first step, chromadb moves from the base dependencies to the `memory` extra.
+When the settings ask for the `chroma` backend and chromadb isn't installed, `resolve_provider` uses `fts5_only` and logs a warning, and `hachi doctor` reports `memory_backend`.
+The fallback lives in one place, `effective_backend` in `src/hachi/core/memory/_backends.py`.
+The dev extra includes `memory`, so the tests still cover ChromaDB, and a test checks in a fresh interpreter that Hachi works without it.
+The Docker image takes a `HACHI_EXTRAS` build argument for installs that want the extra.
+
+Why.
+The base install drops from 112 packages to 58 and loses the open advisories.
+Installs without the extra keep keyword recall over the same `.og` files instead of failing, and nobody's stored memories are deleted.
+
+
+## List vector results before keyword results in the sqlite memory backend (2026-12-05)
+
+Found.
+ADR-0009 planned to merge the `sqlite` backend's vector and keyword results with the reciprocal rank fusion that hybrid ChromaDB recall uses.
+On the memory recall benchmark, that fusion ranked the right fact first for 6 of 15 paraphrased questions, against 11 for vector search alone.
+The two searches share node ids, so a keyword match on a wrong fact added to its vector score and pushed it above the right one.
+
+Decided.
+`SqliteMemoryProvider.search` in `src/hachi/core/memory/_file_providers.py` returns the vector results, closest first and within `memory.recall_distance_max`, and fills the places left with the keyword results they missed.
+
+Why.
+The backend then matches ChromaDB on every benchmark number.
+A fact that only keyword search finds, such as an exact name or code, appears only when fewer vector results than asked for are within the cutoff, which the benchmark doesn't measure.
+Revisit this if the benchmark gains queries where keyword search finds what vector search misses.
+
+
+## Reach memory through the provider interface, starting with each turn's snapshot (2026-12-05)
+
+Found.
+ADR-0009 says every memory backend implements the `MemoryProvider` interface, so the agent doesn't change when the store does.
+The code never got there: the provider was used only at boot, and the engine called about twenty `MemoryVault` methods directly, including ChromaDB collection objects.
+Each backend without a vault then needed its own `if self.vault ... else` branch (BB-138 to BB-141), and features without one, such as each turn's memory snapshot, were missing on `sqlite`.
+
+Decided.
+The session keeps its memory provider on every backend (`set_memory_provider`, and `set_vault` wraps a vault in `ChromaMemoryProvider`), and engine features move from `self.vault` to provider methods one at a time, in the order of #292.
+The first is `read_memory_snapshot`: `ChromaMemoryProvider` builds it from the vault as before, and the keyword and `sqlite` providers build it from `profile.og`, `agent.og`, and the newest facts, through `src/hachi/core/memory/_snapshot.py`.
+`MemoryIndex` now stores each node's own write time, read from its `updated` attribute, and keeps its refresh time in a separate `mem_meta` table for the vector sync.
+
+Why.
+One interface keeps the fallback in one place per feature instead of a branch at every caller, and makes the switch of the default backend a configuration change, as ADR-0009 intends.

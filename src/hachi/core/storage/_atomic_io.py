@@ -1,7 +1,7 @@
 """Shared atomic file writes and corrupt-file quarantine helpers.
 
 JSON-backed state stores (``secret_store.py``'s encrypted-file/metadata stores,
-``onboarding.py``'s ``onboarding_state.json``, the OG engine's
+``config/_onboarding.py``'s ``onboarding_state.json``, the OG engine's
 ``skill_usage.json``) use these helpers. A plain ``Path.write_text`` is not
 atomic, so a crash/kill mid-write (or a full disk) can leave a truncated/corrupt
 JSON file on disk. Combined with a read path that swallows any parse error and
@@ -10,7 +10,7 @@ in-memory state → next write persists the empty state, permanently destroying
 whatever was on disk before the crash.
 
 This module uses the same pattern as :class:`hachi.jobs.scheduler.ScheduleStore`
-and :class:`hachi.core.checkpoints.CheckpointManager`: write to a sibling temp
+and :class:`hachi.core.storage.CheckpointManager`: write to a sibling temp
 file in the *same* directory, then :func:`os.replace` onto the final path.
 ``os.replace`` is atomic on both POSIX and Windows (same-volume), so a crash
 mid-write either leaves the old file completely intact or the new file

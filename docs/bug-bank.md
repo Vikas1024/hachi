@@ -70,7 +70,7 @@ If nothing locks the bug yet, write "none yet" and note that a regression test s
 - Symptom: `AttributeError` reaching for `paths.workspace_dir`.
 - Root cause: the path accessor was never named that.
 - Avoid: use `paths.skills_dir` (and the other `get_hachi_paths()` accessors: `config_dir`, `data_dir`, `state_dir`, `cache_dir`).
-- Locked by: `src/hachi/core/paths.py` (covered by the strict mypy gate).
+- Locked by: `src/hachi/core/config/_paths.py` (covered by the strict mypy gate).
 
 ### BB-6: `ProcessSharedServices` is `None` before a session boots
 
@@ -569,10 +569,10 @@ If nothing locks the bug yet, write "none yet" and note that a regression test s
   Calling `SessionStore.delete_session(sid)` (and the bulk `delete_sessions_before(cutoff)` used by `hachi session clean`) removed the `sessions` row and `messages` rows, but left that session's `interaction_log` rows (full user_input/agent_output transcript, added by an earlier audit fix) and `idempotency_keys` rows (cached full turn responses, added by another earlier audit fix) behind in `sessions.db`.
   A "deleted" session's content was still fully recoverable via `get_interactions(session_id=...)` or a replayed idempotency key.
   Separately, `JobQueue.cleanup_completed()` (defined 3x: abstract/`InMemoryJobQueue`/`SQLiteJobQueue` in `src/hachi/jobs/queue.py`) prunes only the `jobs` table and has zero callers anywhere in `src/`.
-  No periodic sweep wires it in, and no equivalent retention logic exists at all for `daily_spend` or `CheckpointManager`'s edit-undo snapshots (`src/hachi/core/checkpoints.py` has no age/expiry concept whatsoever).
+  No periodic sweep wires it in, and no equivalent retention logic exists at all for `daily_spend` or `CheckpointManager`'s edit-undo snapshots (`src/hachi/core/storage/_checkpoints.py` has no age/expiry concept whatsoever).
 - Root cause: `delete_session`/`delete_sessions_before` were written when `messages` was the only child table of `sessions`; `interaction_log` and `idempotency_keys` were added later (by two earlier audit fixes) without updating the delete paths to cascade to them.
   There is no `FOREIGN KEY ... ON DELETE CASCADE` on either table (SQLite requires `PRAGMA foreign_keys=ON` and an explicit `ON DELETE CASCADE` clause, and neither table declares one), so nothing enforces this at the schema level; it's a manual multi-DELETE responsibility that silently drifted out of sync.
-- Fix: `SessionStore.delete_session` and `SessionStore.delete_sessions_before` (both in `src/hachi/core/session_store.py`) now also `DELETE FROM interaction_log WHERE session_id = ...` and `DELETE FROM idempotency_keys WHERE session_id = ...` inside the same transaction, before the `sessions` row(s) are removed.
+- Fix: `SessionStore.delete_session` and `SessionStore.delete_sessions_before` (both in `src/hachi/core/sessions/_store.py`) now also `DELETE FROM interaction_log WHERE session_id = ...` and `DELETE FROM idempotency_keys WHERE session_id = ...` inside the same transaction, before the `sessions` row(s) are removed.
   Retention-sweep follow-up: investigated wiring `cleanup_completed()` into the worker idle loop (`_start_timeout_sweep`/`_start_eval_report_scheduler` in `src/hachi/gateway/orchestrator.py`, both daemon-thread sweep patterns already called from `boot_agent`) but did not wire it in this pass.
   `orchestrator.py` had substantial unrelated uncommitted WIP (a concurrent BB-45 scheduler-sharing fix) in the exact function body the new call would land in, and forcing an edit into actively-changing shared code risked a bad merge for that other in-flight task.
   Left un-wired; tracked as follow-up, not silently dropped.
@@ -744,12 +744,12 @@ If nothing locks the bug yet, write "none yet" and note that a regression test s
   Worse, every one of these stores' read paths caught any `json.JSONDecodeError` or generic parse exception and silently returned an empty dict or default model, with no record that the file had ever been corrupt.
   Combined, this is a self-wipe cascade: a corrupt read silently resets in-memory state to empty, and the very next legitimate write (`upsert`/`set`/`save_state`/`record_use`) persists that empty state, permanently destroying whatever was on disk before the crash, with zero trace that data loss occurred.
 - Root cause: each store independently hand-rolled its own "write the file" logic with a plain `write_text`, and its own "read the file" logic with a bare `except Exception: return {}`.
-  There was no shared atomic-write helper anywhere these JSON state files are written, unlike `hachi.jobs.scheduler.ScheduleStore.save` and `hachi.core.checkpoints.CheckpointManager._save_index`, which already did this correctly (temp file in the same directory + `os.replace`, atomic on both POSIX and Windows).
+  There was no shared atomic-write helper anywhere these JSON state files are written, unlike `hachi.jobs.scheduler.ScheduleStore.save` and `hachi.core.storage.CheckpointManager._save_index`, which already did this correctly (temp file in the same directory + `os.replace`, atomic on both POSIX and Windows).
   The corrupt-read handlers never flagged/quarantined the bad file before returning the default, so there was nothing to prevent the following write from clobbering it.
-- Fix: new shared helper module `src/hachi/core/atomic_io.py`, with `atomic_write_json(path, payload)` (temp file via `tempfile.mkstemp` in the same parent directory + `os.replace`, copying the exact pattern already used by `ScheduleStore.save`/`CheckpointManager._save_index`) and `quarantine_corrupt_file(path)` (renames an unparseable file to `<path>.corrupt-<unix-ts>` and logs a `WARNING`, returning the quarantine path).
-  Wired into every JSON-state write/read site found by grep: in `src/hachi/core/secret_store.py`, `_MetadataStore._load`/`_save`, `EncryptedFileSecretStore._read_blob`, and `_encrypt_all`'s write (the exact code flagged by the audit); in `src/hachi/core/onboarding.py`, `OnboardingService.resume_state`/`save_state`; and in `src/hachi/og_engine/engine.py`, `SkillEngine._load_usage`/`_save_usage` (the `skill_usage.json` writer).
+- Fix: new shared helper module `src/hachi/core/storage/_atomic_io.py`, with `atomic_write_json(path, payload)` (temp file via `tempfile.mkstemp` in the same parent directory + `os.replace`, copying the exact pattern already used by `ScheduleStore.save`/`CheckpointManager._save_index`) and `quarantine_corrupt_file(path)` (renames an unparseable file to `<path>.corrupt-<unix-ts>` and logs a `WARNING`, returning the quarantine path).
+  Wired into every JSON-state write/read site found by grep: in `src/hachi/core/secret_store.py`, `_MetadataStore._load`/`_save`, `EncryptedFileSecretStore._read_blob`, and `_encrypt_all`'s write (the exact code flagged by the audit); in `src/hachi/core/config/_onboarding.py`, `OnboardingService.resume_state`/`save_state`; and in `src/hachi/og_engine/engine.py`, `SkillEngine._load_usage`/`_save_usage` (the `skill_usage.json` writer).
   Every corrupt-read branch now calls `quarantine_corrupt_file()` before returning the empty/default value, so the bad file is preserved on disk (inspectable, recoverable) and can never be silently overwritten by whatever write happens next.
-- Avoid: any JSON-backed state file must be written via `hachi.core.atomic_io.atomic_write_json` (never a bare `Path.write_text` of a live path), and any read path that swallows a parse error must call `quarantine_corrupt_file()` on that path before returning a default/empty value, so a corrupt read can never cascade into a write that permanently destroys the pre-crash data.
+- Avoid: any JSON-backed state file must be written via `hachi.core.storage.atomic_write_json` (never a bare `Path.write_text` of a live path), and any read path that swallows a parse error must call `quarantine_corrupt_file()` on that path before returning a default/empty value, so a corrupt read can never cascade into a write that permanently destroys the pre-crash data.
   Copy this pattern (already correct in `ScheduleStore`/`CheckpointManager`) rather than hand-rolling a new one.
 - Locked by: `tests/test_atomic_state_writes.py`.
   `TestAtomicWriteJson` and `TestQuarantineCorruptFile` unit-test the shared helpers directly (including simulating a crash via `patch("os.replace", side_effect=OSError)` and confirming the original file survives untouched with no leftover temp file); `TestMetadataStoreSelfWipe`, `TestEncryptedFileSecretStoreSelfWipe`, `TestOnboardingStateSelfWipe`, and `TestSkillUsageSelfWipe` each reproduce the exact self-wipe cascade end-to-end against the real store classes (corrupt file → read → confirm quarantined-not-clobbered; simulated crash during a second write → confirm the first write's data survives).
@@ -984,9 +984,9 @@ If nothing locks the bug yet, write "none yet" and note that a regression test s
   The `ResidentWorkerThread._run()` loop only called `execute_one()` on idle and had no periodic maintenance step.
   Session-store tables had no cleanup methods at all; `CheckpointManager` had no prune method.
 - Fix:
-  - Added `SessionStore.cleanup_idempotency_keys()`, `cleanup_interaction_log()`, and `cleanup_daily_spend()` (`core/session_store.py`).
-  - Added `CheckpointManager.prune_old_snapshots()` (`core/checkpoints.py`).
-  - Added `RetentionSettings` to `core/settings.py` (maps to `[retention]` in `settings.toml`; conservative defaults: jobs 24 h, interaction_log 90 d, idempotency keys 48 h, daily_spend 365 d, checkpoints 30 d, sweep every 3600 s).
+  - Added `SessionStore.cleanup_idempotency_keys()`, `cleanup_interaction_log()`, and `cleanup_daily_spend()` (`core/sessions/_store.py`).
+  - Added `CheckpointManager.prune_old_snapshots()` (`core/storage/_checkpoints.py`).
+  - Added `RetentionSettings` to `core/config/_settings.py` (maps to `[retention]` in `settings.toml`; conservative defaults: jobs 24 h, interaction_log 90 d, idempotency keys 48 h, daily_spend 365 d, checkpoints 30 d, sweep every 3600 s).
   - Extended `ResidentWorkerThread.__init__` with optional `session_store`, `checkpoint_manager`, and retention-TTL params; added `_maybe_sweep()` / `_do_sweep()` called on every idle poll cycle.
   - `boot_agent` in `gateway/orchestrator.py` now passes `session_store`, `checkpoint_manager`, and `RetentionSettings` values to `ResidentWorkerThread`.
 - Avoid: defining a cleanup method without also hooking it into the background maintenance loop.
@@ -1011,10 +1011,10 @@ If nothing locks the bug yet, write "none yet" and note that a regression test s
 
 ### BB-74: `ObservabilitySettings` docstring falsely claimed the gateway called `setup_from_config`
 
-- Symptom: `core/settings.py` docstring for `ObservabilitySettings` said "the gateway calls `setup_from_config` at boot", which was false (BB-73).
+- Symptom: `core/config/_settings.py` docstring for `ObservabilitySettings` said "the gateway calls `setup_from_config` at boot", which was false (BB-73).
   Misleading documentation in the type that developers read first when understanding the config.
 - Root cause: the docstring was written for an intended behavior that was never implemented.
-- Fix: updated the docstring to correctly reference `_apply_observability_settings` in `gateway.orchestrator` as the actual boot wiring point (`core/settings.py`).
+- Fix: updated the docstring to correctly reference `_apply_observability_settings` in `gateway.orchestrator` as the actual boot wiring point (`core/config/_settings.py`).
 - Avoid: writing docstrings that describe intended future behavior as present fact, especially on config classes where operators rely on the doc to understand the actual effect.
 - Locked by: BB-73 tests (the behavior the docstring described is now real).
 
@@ -1483,8 +1483,8 @@ If nothing locks the bug yet, write "none yet" and note that a regression test s
 
 - Symptom: choosing `gemini` during setup wrote `kind = "gemini"` to `settings.toml`, which then crashed `load_effective_config()` with a Pydantic validation error because `ProviderKind` omitted `"gemini"`.
   Separately, finishing `hachi quickstart` persisted `permissions.tier` in `settings.toml` but never wrote `device-permissions.og`, so the user's first `hachi run` popped up a second redundant permissions wizard.
-- Root cause: `_PROVIDER_KINDS` in `core/onboarding.py` drifted from `ProviderKind` in `core/settings.py`, and `apply_setup()` updated `settings.toml` without syncing `device-permissions.og`.
-- Avoid: keep `ProviderKind` in `core/settings.py` in sync with `OnboardingService` providers, and always write `device-permissions.og` during `apply_setup()` whenever it is missing or the tier/paths changed.
+- Root cause: `_PROVIDER_KINDS` in `core/config/_onboarding.py` drifted from `ProviderKind` in `core/config/_settings.py`, and `apply_setup()` updated `settings.toml` without syncing `device-permissions.og`.
+- Avoid: keep `ProviderKind` in `core/config/_settings.py` in sync with `OnboardingService` providers, and always write `device-permissions.og` during `apply_setup()` whenever it is missing or the tier/paths changed.
 - Locked by: `tests/test_setup_engine.py::test_quick_setup_persists_and_reloads_gemini`, `tests/test_setup_engine.py::test_quick_setup_writes_device_permissions_og`.
 
 ### BB-103: Memory search returned deleted entries after an empty refresh (#176)
@@ -1691,7 +1691,7 @@ If nothing locks the bug yet, write "none yet" and note that a regression test s
   `astimezone()` yields a fixed-offset `datetime.timezone`, which never has `.key` (only a real `ZoneInfo` does), so the branch was unreachable and the helper always fell back to `"UTC"`.
   There was also no way for a user to set a zone (`HACHI_TIMEZONE` did not exist), and the tool schema told the model the value "Defaults to system local timezone", so the model never passed one.
   Nothing tested the default path, only the explicit `timezone=` argument.
-- Fix: new `hachi/core/timezones.py::resolve_timezone_name()`, one resolver for the engine, with precedence `HACHI_TIMEZONE` → `[locale] timezone` (new setting) → `/etc/localtime` symlink target → `/etc/timezone` → current-UTC-offset match preferring the `time.tzname` abbreviation → `UTC`.
+- Fix: new `hachi/core/config/_timezones.py::resolve_timezone_name()`, one resolver for the engine, with precedence `HACHI_TIMEZONE` → `[locale] timezone` (new setting) → `/etc/localtime` symlink target → `/etc/timezone` → current-UTC-offset match preferring the `time.tzname` abbreviation → `UTC`.
   Every candidate is validated with `ZoneInfo` and dropped on failure.
   `jobs/scheduler._resolve_tz("local")` now uses the same resolver.
   `calendar._dt_field` attaches the resolved zone's offset to naive datetimes before sending and always emits the IANA `timeZone`.
@@ -1969,7 +1969,7 @@ If nothing locks the bug yet, write "none yet" and note that a regression test s
 ### BB-157: Every command failed on a settings file that said `backend = "chroma"`
 
 - Symptom: after the `chroma` backend was removed, `hachi doctor` and every other command stopped with a `ValidationError` on `memory.backend` for a `settings.toml` that still named it, as files written while it was the default do.
-- Root cause: `MemorySettings.backend` in `src/hachi/core/settings.py` accepts only the backends that exist, and nothing read the old value.
+- Root cause: `MemorySettings.backend` in `src/hachi/core/config/_settings.py` accepts only the backends that exist, and nothing read the old value.
 - Avoid: when you remove a value that settings files hold, read it as its replacement, or the settings that worked yesterday stop every command.
 - Locked by: `tests/unit/core/test_memory_settings.py::test_a_settings_file_naming_the_removed_chroma_backend_loads_as_sqlite`.
 
@@ -2016,6 +2016,21 @@ If nothing locks the bug yet, write "none yet" and note that a regression test s
 - Root cause: the tests used a 10 ms breaker cooldown, and `time.monotonic` on Windows ticks every 15.6 ms, so a tick between the failure and the snapshot made the cooldown look already over.
 - Avoid: a test of a timeout or cooldown controls the clock instead of sleeping; real-time durations shorter than about 20 ms aren't measurable on Windows.
 - Locked by: `tests/test_resilience.py::TestHealthRecorder::test_half_open_probe_failure_reopens_breaker` and `test_half_open_after_cooldown`, which use a fake clock.
+
+### BB-164: The ratchet reported an existing typing-only import as new after a module move
+
+- Symptom: moving `runtime_events.py` into `hachi.core.events` made `scripts/check_standard.py` report a new TC001 finding in files whose only change was the import path, though `main` had the same finding.
+- Root cause: ruff files an import used only for typing as TC001 when its module resolves to the repo and as TC002 when it doesn't.
+  The ratchet counts the old version of a file after the move, when the old module no longer exists, so the same finding went from TC002 to TC001 and counted as new.
+- Avoid: a ratchet that compares rule counts before and after a change must not count a finding whose rule code depends on what exists on disk under different codes; count such rules together.
+- Locked by: `tests/test_check_standard.py::test_a_moved_module_does_not_turn_an_import_used_for_typing_into_a_new_finding`, with `test_a_new_import_used_only_for_typing_is_still_a_new_finding` keeping real findings.
+
+### BB-165: The [search] settings never reached the search tools
+
+- Symptom: `max_calls_per_turn`, `cache_ttl_seconds`, `window_max_calls`, and `window_seconds` under `[search]` in `settings.toml` had no effect; search always used the defaults.
+- Root cause: both callers of `_register_search_tools_for` in `gateway/orchestrator.py` passed no config, and its fallback read `_current_config` from the settings module, which nothing defines, so it always got `None`.
+- Avoid: don't read optional config through `getattr` on a name that might not exist; load the effective config, and test a setting by changing it and checking the behavior.
+- Locked by: `tests/test_search_platform.py::test_search_tools_use_the_search_settings_from_the_settings_file`.
 
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.

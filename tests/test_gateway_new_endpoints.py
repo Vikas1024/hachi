@@ -132,7 +132,7 @@ def test_get_config_endpoint_includes_limits_keys(monkeypatch: pytest.MonkeyPatc
 
 def _real_config_with_secrets():
     """A real ResolvedConfig populated with secret-shaped fields (BB-57 repro)."""
-    from hachi.core.settings import CapabilityState, ProviderSettings, ResolvedConfig
+    from hachi.core.config._settings import CapabilityState, ProviderSettings, ResolvedConfig
 
     return ResolvedConfig(
         provider=ProviderSettings(
@@ -821,7 +821,7 @@ def test_slash_not_sent_to_llm() -> None:
 
 def _seed_file_meta(tmp_path, *, file_id, name, media_type, extracted_text_ref=None):
     """Insert one FileMeta row and return a fake HachiPaths pointing at tmp_path."""
-    from hachi.core.files.store import FileMeta, FileMetaStore
+    from hachi.core.storage import FileMeta, FileMetaStore
 
     store = FileMetaStore(tmp_path / "files.db")
     store.save(
@@ -855,7 +855,7 @@ def test_message_with_image_attachment_augments_prompt(tmp_path) -> None:
         tmp_path, file_id="img1", name="diagram.png", media_type="image/png"
     )
     cp = _make_cp_with_chat()
-    with patch("hachi.core.paths.get_hachi_paths", return_value=fake_paths):
+    with patch("hachi.core.config._paths.get_hachi_paths", return_value=fake_paths):
         with _app(cp) as client:
             resp = _post_message(client, "what is this?", ["img1"])
     assert resp.status_code == 200
@@ -877,12 +877,12 @@ def test_message_without_attachments_is_not_augmented() -> None:
 
 def test_message_with_unknown_attachment_id_degrades_gracefully(tmp_path) -> None:
     """An unknown attachment_id is skipped, not fatal; the prompt is forwarded unchanged."""
-    from hachi.core.files.store import FileMetaStore
+    from hachi.core.storage import FileMetaStore
 
     FileMetaStore(tmp_path / "files.db")  # empty store → get() returns None
     fake_paths = SimpleNamespace(files_db=tmp_path / "files.db", blobs_dir=tmp_path / "blobs")
     cp = _make_cp_with_chat()
-    with patch("hachi.core.paths.get_hachi_paths", return_value=fake_paths):
+    with patch("hachi.core.config._paths.get_hachi_paths", return_value=fake_paths):
         with _app(cp) as client:
             resp = _post_message(client, "hello", ["does-not-exist"])
     assert resp.status_code == 200

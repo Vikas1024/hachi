@@ -409,7 +409,7 @@ Closed in three layers.
   Keys on persisted `created_at`, so dedup also holds across a restart between the two creates.
 - Tests: 5 in `test_scheduler.py` (within-window, past-window, distinct-identity, window=0 disable, and an across-restart case).
 
-### Ingress idempotency (`core/session_store.py` + `gateway/fastapi_app.py` + frontend `chat.ts`)
+### Ingress idempotency (`core/sessions/_store.py` + `gateway/fastapi_app.py` + frontend `chat.ts`)
 - Found: `POST /sessions/{id}/messages` had no `Idempotency-Key`, so a client retry / reconnect / double-click re-runs the whole turn (double spend + every side effect again).
 - Changed: durable `idempotency_keys` table in SessionStore (`PRIMARY KEY (session_id, idem_key)`, `INSERT OR IGNORE` = first-write-wins, survives restart) + `get/save_idempotent_response`.
   The route reads `Idempotency-Key` (header preferred, `idempotency_key` body field fallback), replays the stored response on a hit, and persists only on success (`send_message` raises on failure → left retryable).
@@ -550,7 +550,7 @@ Both closed:
 ### Enforce the daily spend cap
 
 Found.
-`max_daily_cost_usd` was declared in `LimitSettings` (`core/settings.py`), displayed in the CLI `/spend/daily` route (`cli/main.py`), and stored in the daily ledger via `SessionStore.record_daily_cost`, but never read back to block a turn.
+`max_daily_cost_usd` was declared in `LimitSettings` (`core/config/_settings.py`), displayed in the CLI `/spend/daily` route (`cli/main.py`), and stored in the daily ledger via `SessionStore.record_daily_cost`, but never read back to block a turn.
 `get_daily_spend` had exactly one caller (the display path).
 The per-session and per-turn caps in `core/loop.py` were enforced (`_budget_exceeded` / `_turn_budget_exceeded`) but the calendar-day cap was silently ignored.
 
@@ -561,7 +561,7 @@ Changed.
      Wraps the read in `try/except`: a store failure returns `None` (safe fail-open).
   3. In `_chat_impl_inner` (after `_drain_job_queue`, before `_memory_snapshot` build): calls `_daily_cap_exceeded()`; if truthy, emits `BUDGET_EXCEEDED` event and returns `[BUDGET LIMIT REACHED] daily cost cap reached (~$X.XXXX >= $Y.YY)`, the same format as `loop.py`'s per-session/per-turn refusals.
   4. In `boot_agent`: reads `max_daily_cost_usd` from `limits_cfg` / `HACHI_MAX_DAILY_COST_USD` env (same pattern as session/turn caps), assigns to `session._max_daily_cost_usd` after `set_session_store`.
-  5. Added `BUDGET_EXCEEDED` import from `hachi.core.runtime_events`.
+  5. Added `BUDGET_EXCEEDED` import from `hachi.core.events`.
 - `tests/test_daily_cap_enforcement.py`: new file; 12 focused tests covering all cases: cap not set / zero / store None (all return None), under cap, at cap, over cap, store read error (fail-open), date key alignment, and `_chat_impl_inner` refusal message + event emission.
 
 Why.
@@ -758,7 +758,7 @@ No regression.
 #### Part A: `hachi backup` / `hachi restore` CLI
 
 Found.
-`SessionStore.backup(dest)` existed in `core/session_store.py` with no callers and no CLI entry point.
+`SessionStore.backup(dest)` existed in `core/sessions/_store.py` with no callers and no CLI entry point.
 The memory vault (ChromaDB at `paths.chroma_dir`) had no backup path at all.
 Users had no supported way to protect or recover their session history or memory vault.
 
@@ -991,7 +991,7 @@ Changed.
   SQLite implementation does a single `UPDATE … WHERE status = 'dead_letter'` so it's atomic and durable.
 - `update_status` in `SQLiteJobQueue`: clears `_func_table` entry on `DEAD_LETTER` (same as `FAILED`/`COMPLETED`/`CANCELLED`).
 
-*`src/hachi/core/runtime_read_models.py`*
+*`src/hachi/core/events/_read_models.py`*
 - `RuntimeReadModelStore.consume_event`: added `"job.dead_letter"` alongside `"job.failed"` in the failure-projection branch so dead-lettered jobs appear in `failed_jobs()` / the web UI "Needs attention" panel.
 
 *`src/hachi/cli/commands/jobs.py`* (new file)
@@ -1018,7 +1018,7 @@ PYTHONPATH=src uv run --with pytest --no-project pytest \
 # → 41 passed
 
 uv run ruff check src/hachi/jobs/queue.py src/hachi/cli/main.py \
-    src/hachi/cli/commands/jobs.py src/hachi/core/runtime_read_models.py \
+    src/hachi/cli/commands/jobs.py src/hachi/core/events/_read_models.py \
     tests/test_job_dead_letter.py tests/test_job_queue.py
 # → All checks passed
 
@@ -1546,12 +1546,12 @@ All logic is extracted into a pure module with no orchestrator imports:
 - `maybe_generate_report(store, *, out_dir, marker_path, interval_seconds, limit, emit, now)`: the single testable unit the thread calls each wake
 
 Opt-in, default off.
-`EvalReportSettings(BaseModel)` in `src/hachi/core/settings.py` with `enabled: bool = False`, `interval_seconds: int = 604800`, `limit: int = 1000`.
+`EvalReportSettings(BaseModel)` in `src/hachi/core/config/_settings.py` with `enabled: bool = False`, `interval_seconds: int = 604800`, `limit: int = 1000`.
 Boot wiring in `orchestrator.boot_agent` reads `config.get("eval_reports", {})` and calls `_start_eval_report_scheduler` only when `enabled=True`.
 Nothing runs unless the operator adds `[eval_reports] enabled = true` to `settings.toml`.
 
 Event.
-`EVAL_REPORT_GENERATED = "eval.report.generated"` added to `src/hachi/core/runtime_events.py`.
+`EVAL_REPORT_GENERATED = "eval.report.generated"` added to `src/hachi/core/events/_taxonomy.py`.
 Payload carries `markdown_path`, `json_path`, `total_turns`, `failure_rate`, `generated_at`.
 
 Output location.
@@ -1573,12 +1573,12 @@ uv run pytest tests/test_eval_scheduled_report.py -q
 uv run pytest tests/test_eval_report.py tests/test_eval_runner.py tests/test_eval_replay.py -q
 # 55 passed in 5.71s (no regression)
 
-uv run ruff check src/hachi/core/eval src/hachi/core/runtime_events.py \
+uv run ruff check src/hachi/core/eval src/hachi/core/events/_taxonomy.py \
     src/hachi/gateway/orchestrator.py src/hachi/cli/commands/eval.py \
     tests/test_eval_scheduled_report.py
 # All checks passed!
 
-uv run mypy src/hachi/core/eval src/hachi/core/runtime_events.py \
+uv run mypy src/hachi/core/eval src/hachi/core/events/_taxonomy.py \
     src/hachi/cli/commands/eval.py --ignore-missing-imports
 # Success: no issues found in 8 source files
 
@@ -1737,7 +1737,7 @@ Design (implemented exactly).
 
 5. Part D fix: `search_delegations` now calls `_redact_results()` on its return path, matching `semantic_search` and `search_user_profile`.
 
-Settings (`src/hachi/core/settings.py`, strict-gated): `episodic_top_k: int = 3` added to `MemorySettings`.
+Settings (`src/hachi/core/config/_settings.py`, strict-gated): `episodic_top_k: int = 3` added to `MemorySettings`.
 Set to 0 to disable episodic recall.
 
 Invariants preserved.
@@ -1752,7 +1752,7 @@ Files changed.
 |------|--------|
 | `memory/_vault.py` | Add `episodic_memory` to `_COLLECTION_SPECS`; add `episodic_collection` lazy property; add `upsert_episode()` + `search_episodic()`; fix `search_delegations` to call `_redact_results()` |
 | `src/hachi/core/memory/_session.py` | Add `build_episode_summary()` pure function (module level) |
-| `src/hachi/core/settings.py` | Add `episodic_top_k: int = 3` to `MemorySettings` |
+| `src/hachi/core/config/_settings.py` | Add `episodic_top_k: int = 3` to `MemorySettings` |
 | `src/hachi/gateway/orchestrator.py` | Add `self._episodic_top_k = 3` in `__init__`; wire episodic recall in turn start; wire episodic capture in `shutdown()`; set `session._episodic_top_k = _memory_settings.episodic_top_k` in `boot_agent` |
 | `tests/test_episodic_memory.py` | New: 19 tests covering `build_episode_summary`, round-trip upsert/search, redaction, top_k=0 guard, idempotency, search_delegations redaction (Part D) |
 
@@ -1767,10 +1767,10 @@ Verification.
 uv run pytest tests/test_episodic_memory.py tests/test_memory_fixes.py tests/test_memory_vault_close.py tests/test_memory_provider.py -q
 # 61 passed in 8.92s
 
-uv run ruff check src/hachi/core/memory/_vault.py src/hachi/core/memory/_session.py src/hachi/core/settings.py src/hachi/gateway/orchestrator.py tests/test_episodic_memory.py
+uv run ruff check src/hachi/core/memory/_vault.py src/hachi/core/memory/_session.py src/hachi/core/config/_settings.py src/hachi/gateway/orchestrator.py tests/test_episodic_memory.py
 # All checks passed!
 
-uv run mypy src/hachi/core/memory/_vault.py src/hachi/core/settings.py --ignore-missing-imports
+uv run mypy src/hachi/core/memory/_vault.py src/hachi/core/config/_settings.py --ignore-missing-imports
 # Success: no issues found in 2 source files
 
 uv run python -m mypy --config-file mypy-strict-gate.ini
@@ -1830,7 +1830,7 @@ Both remain at 0 errors after this change.
 | File | Change |
 |------|--------|
 | `memory/_vault.py` | Add `_DECAY_OVERFETCH`, `_DECAY_OVERFETCH_CAP` constants; add `_decay_score()` module-level pure function; add `decay_half_life_days` param to `__init__`; add `apply_decay` param to `_query_collection` with over-fetch and try/except-wrapped re-rank; add `apply_decay=False` to `search_user_profile` call |
-| `src/hachi/core/settings.py` | Add `decay_half_life_days: float | None = None` to `MemorySettings` |
+| `src/hachi/core/config/_settings.py` | Add `decay_half_life_days: float | None = None` to `MemorySettings` |
 | `src/hachi/core/memory/_provider.py` | Add `decay_half_life_days: float | None = None` kwarg to `ChromaMemoryProvider.initialize()`; thread it into `_kwargs` |
 | `src/hachi/gateway/orchestrator.py` | Pass `decay_half_life_days=_memory_settings.decay_half_life_days` in the `ChromaMemoryProvider.initialize()` call in `boot_agent` |
 | `test_memory_decay.py` | New: 20 tests covering `_decay_score` unit (age-0, half-life, unparseable, empty, Unknown-Date, distance-0, extreme-age, monotonicity, naive-ts, future-ts, half-life-0-guard), re-rank order flip via `_query_collection` and `semantic_search`, over-fetch+truncate, user_profile not-decayed, distance-gate-precedes-decay, default-off parity, recent-facts contract |
@@ -1847,7 +1847,7 @@ python -m pytest tests/test_memory_decay.py tests/test_episodic_memory.py tests/
 python -m mypy --config-file mypy-strict-gate.ini
 # Success: no issues found in 36 source files
 
-python -m ruff check src/hachi/core/memory/_vault.py src/hachi/core/memory/_provider.py src/hachi/core/settings.py src/hachi/gateway/orchestrator.py tests/test_memory_decay.py
+python -m ruff check src/hachi/core/memory/_vault.py src/hachi/core/memory/_provider.py src/hachi/core/config/_settings.py src/hachi/gateway/orchestrator.py tests/test_memory_decay.py
 # All checks passed!
 ```
 
@@ -2384,7 +2384,7 @@ Decided.
 The code before the change is the baseline, so there is no file to maintain, and a cleanup tightens the check for every later change by itself.
 It checks file size, function size and complexity, the added ruff groups, environment reads outside the settings layer, and whether touched files are in the strict mypy gate.
 Findings that move with code between changed files still count as existing, renames are followed, and import-only changes don't count as touches, so cleanups that move code pass.
-`read_env` in `hachi.core.config_loader` is the one place for reading a variable outside the settings models.
+`read_env` in `hachi.core.config` is the one place for reading a variable outside the settings models.
 The relaxed thresholds in `[tool.ruff.lint.pylint]` are gone, so ruff's defaults apply everywhere.
 
 Why.
@@ -2524,3 +2524,20 @@ The maintainer chose this on 2026-12-05, along with keyword-only skill ranking a
 
 Why.
 One memory store and one code path for every memory feature, with no dependency or advisories kept for installs that don't exist.
+
+## Load the public names of core subpackages lazily (2026-12-06)
+
+Found.
+The planned `hachi.core` subpackages import each other at module level: `config` imports `storage`, `storage` imports `events`, `events` imports `security`, and `security` imports `config`.
+If each `__init__.py` imported its modules, as `hachi.core.memory` does, importing any of the four would load all of them, and which one a process imported first would decide whether it started or failed with an `ImportError`.
+Importing `get_hachi_paths` would also load `onboarding.py` and the gateway modules it imports.
+
+Decided.
+A `hachi.core` subpackage lists each public name and its private module in `_EXPORTS`, repeats the names in a `TYPE_CHECKING` import block and in `__all__`, and resolves them at runtime with `lazy_exports` (PEP 562) from `src/hachi/core/_lazy_exports.py`, behind `if not TYPE_CHECKING:`.
+Without that guard, mypy treats the module `__getattr__` as a source of any name: it accepted a misspelled import and typed every import from the subpackage as `Any`.
+A name is looked up in its module on every read and never cached, so a test that patches the private module is seen by code that imports the name from the subpackage, as it was when the module sat at the top of `hachi.core`.
+`tests/unit/core/test_package_exports.py` keeps the three lists in step, checks that importing a subpackage loads none of its modules, and checks that tests patch the private module rather than the subpackage, since undoing a patch on the subpackage leaves the saved value there.
+`hachi.core.events` (#260) is the first subpackage built this way.
+
+Why.
+Moving modules into subpackages then changes no import order, no startup cost, and no test's patch target, and a type checker still rejects a name the subpackage doesn't export.

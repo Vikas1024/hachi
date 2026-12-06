@@ -27,8 +27,8 @@ from typing import IO, Any, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from hachi.core.migrations import apply_migrations
-from hachi.core.runtime_events import FILE_UPLOADED, RuntimeEvent, now_iso
+from hachi.core.events import FILE_UPLOADED, RuntimeEvent, now_iso
+from hachi.core.storage._migrations import apply_migrations
 
 logger = logging.getLogger(__name__)
 
@@ -160,7 +160,7 @@ class LocalStorageProvider:
     """Disk-backed blob store under ``blobs_dir``.
 
     Writes use the atomic temp-file + ``os.replace`` technique from
-    :class:`~hachi.core.checkpoints.CheckpointManager` so a crash mid-write
+    :class:`~hachi.core.storage.CheckpointManager` so a crash mid-write
     never leaves a corrupt partial file.
     """
 
@@ -383,7 +383,7 @@ _FILES_MIGRATIONS: list[tuple[str, str]] = [
 class FileMetaStore:
     """SQLite-backed metadata store for the file attachment platform.
 
-    Uses the shared :func:`~hachi.core.migrations.apply_migrations` helper so
+    Uses the shared :func:`~hachi.core.storage.apply_migrations` helper so
     both fresh installs and upgrades receive the ``files`` table without an
     explicit migration version counter.
     """
@@ -480,7 +480,7 @@ class FilePipeline:
         meta_store:    Where FileMeta records are persisted.
         storage:       Where raw bytes live.
         scanner:       Virus/malware scan hook (default: :class:`NoOpScanner`).
-        event_bus:     Optional :class:`~hachi.core.event_bus.EventBus` for reactive
+        event_bus:     Optional :class:`~hachi.core.events.EventBus` for reactive
                        ``file.uploaded`` dispatch.  When ``None``, reactive extraction
                        is skipped.
         allowed_types: Set of allowed MIME base types.  Empty = allow all.

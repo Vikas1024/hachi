@@ -1,10 +1,7 @@
 from __future__ import annotations
 
-import asyncio
 import hashlib
-import json
 import logging
-import os
 import secrets
 import uuid
 from collections.abc import AsyncIterator
@@ -14,29 +11,27 @@ from typing import Any
 
 import anyio
 from fastapi import (
-    APIRouter,
     Depends,
     FastAPI,
     HTTPException,
-    Query,
     Request,
     status,
 )
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.responses import Response
 from starlette.staticfiles import StaticFiles
 
 # UC-PERM-006: approvals inbox REST surface. core/security/_approvals.py is a foundation
 # module that is always present, so these imports are direct.
+from hachi.core.config import read_env
 from hachi.core.security import (
     RateLimiter,
 )
 from hachi.gateway.control_plane import (
-    PROTOCOL_VERSION,
     GatewayControlPlane,
     GatewayProtocolError,
     GatewayUnavailableError,
@@ -58,12 +53,12 @@ from hachi.gateway.routes.og import build_og_router
 from hachi.gateway.routes.openai import build_openai_router
 from hachi.gateway.routes.runs import build_runs_router
 from hachi.gateway.routes.runtime import build_runtime_router
+from hachi.gateway.routes.sessions import build_sessions_router
 from hachi.gateway.routes.setup import build_setup_router
 from hachi.gateway.routes.skills import build_skills_router
 from hachi.gateway.routes.spend import build_spend_router
+from hachi.gateway.routes.system import build_system_router
 from hachi.gateway.routes.voice import build_voice_router
-from hachi.gateway.shared_services import resolve_session_store
-from hachi.gateway.slash_commands import remember_reply
 
 _log = logging.getLogger(__name__)
 
@@ -75,105 +70,13 @@ def _is_loopback_host(host: str) -> bool:
 
 def _int_env(name: str, default: int) -> int:
     try:
-        return int(os.environ.get(name, "") or default)
+        return int(read_env(name) or default)
     except ValueError:
         return default
 
 
 def _parse_allowlist(raw: str | None) -> set[str]:
     return {item.strip() for item in raw.split(",")} - {""} if raw else set()
-
-
-class HealthResponse(BaseModel):
-    """Liveness: the service is up, with its protocol version and the server time."""
-
-    status: str
-    service: str
-    protocol_version: str
-    time: str
-
-
-class ReadinessResponse(BaseModel):
-    """Readiness: whether the gateway can serve requests, and what blocks it if not."""
-
-    status: str
-    ready: bool
-    blockers: list[str]
-    checks: dict[str, str] = Field(default_factory=dict)
-    active_connections: int
-    time: str
-
-
-class SessionCreateRequest(BaseModel):
-    """Open a session for a client surface, such as the TUI or the web UI."""
-
-    client_id: str
-    surface: str
-    protocol_version: str = PROTOCOL_VERSION
-    capabilities: list[str] = Field(default_factory=list)
-
-
-class SessionCreateResponse(BaseModel):
-    """The new session's id and the capabilities the gateway offers."""
-
-    accepted: bool
-    session_id: str
-    protocol_version: str
-    server_capabilities: list[str]
-
-
-class SessionMessageRequest(BaseModel):
-    """A user message for a session, with optional attachments."""
-
-    prompt: str
-    attachment_ids: list[str] = []
-    # Optional ingress idempotency token. When supplied (preferably via the
-    # ``Idempotency-Key`` HTTP header, with this body field as a fallback), a duplicate
-    # POST with the same key replays the prior turn's response instead of re-running the
-    # turn (no double spend / duplicate side effects). The header takes precedence.
-    idempotency_key: str | None = None
-
-
-class SessionMessageResponse(BaseModel):
-    """The agent's reply to a message."""
-
-    response: str
-    # Optional: the normal chat path returns the resolved session_id, but
-    # synthetic slash-command replies (e.g. /model, /help) omit it. The client
-    # already knows which session it posted to, so echoing it back (and risking a
-    # literal "None") is noise. Excluded from the payload when None via the
-    # route's response_model_exclude_none.
-    session_id: str | None = None
-
-
-class GatewayEventPayload(BaseModel):
-    """One event from a session's event stream."""
-
-    sequence: int
-    event_type: str
-    payload: dict[str, Any]
-    time: str
-
-
-class SessionEventsResponse(BaseModel):
-    """A page of session events, with the sequence number to read from next."""
-
-    session_id: str
-    events: list[GatewayEventPayload]
-    next_sequence: int
-
-
-class SessionCloseResponse(BaseModel):
-    """Whether the session closed."""
-
-    session_id: str
-    closed: bool
-
-
-class SessionInterruptResponse(BaseModel):
-    """Response for POST /sessions/{session_id}/interrupt."""
-
-    interrupted: bool
 
 
 class RuntimeEventsResponseItem(BaseModel):
@@ -194,20 +97,7 @@ class MemoryFactDeleteResponse(BaseModel):
     ok: bool
 
 
-class CapabilityToggleRequest(BaseModel):
-    """Body for PUT /capabilities/{id}/enabled."""
-
-    enabled: bool
-
-
 # Request models for the config, permissions, MCP, skills, and authoring routes
-
-
-class AlwaysAllowRequest(BaseModel):
-    """Body for POST /sessions/{id}/permissions/always-allow (G1-T4)."""
-
-    request: str
-    action: str
 
 
 # ---------------------------------------------------------------------------
@@ -226,7 +116,8 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
     # in-flight per-turn send_message threads without queuing. Configurable via
     # HACHI_GATEWAY_THREAD_LIMITER; intentionally separate from the session-object
     # cap (HACHI_GATEWAY_MAX_SESSIONS) which governs agent lifetime, not I/O threads.
-    _thread_cap = int(os.environ.get(_GATEWAY_THREAD_LIMITER_ENV, str(_DEFAULT_THREAD_LIMITER)))
+    _raw_cap = read_env(_GATEWAY_THREAD_LIMITER_ENV)
+    _thread_cap = int(_raw_cap if _raw_cap is not None else str(_DEFAULT_THREAD_LIMITER))
     anyio.to_thread.current_default_thread_limiter().total_tokens = _thread_cap
     yield
 
@@ -297,7 +188,7 @@ def create_gateway_app(
         credentials / auth headers, because that combination is a security anti-pattern.
     """
     # Determine effective auth posture.
-    _no_auth_override = os.environ.get("HACHI_GATEWAY_NO_AUTH", "").strip() == "1"
+    _no_auth_override = (read_env("HACHI_GATEWAY_NO_AUTH") or "").strip() == "1"
 
     # Guard 1: NO_AUTH is only allowed on loopback.
     if _no_auth_override and bind_host is not None and not _is_loopback_host(bind_host):
@@ -339,7 +230,7 @@ def create_gateway_app(
 
     app = FastAPI(title="Hachi Gateway", version="1.0.0", lifespan=_lifespan)
 
-    _raw_origins = os.environ.get("HACHI_CORS_ORIGINS", "")
+    _raw_origins = read_env("HACHI_CORS_ORIGINS") or ""
     _cors_origins: list[str] = (
         [o.strip() for o in _raw_origins.split(",") if o.strip()]
         if _raw_origins.strip()
@@ -529,58 +420,12 @@ def create_gateway_app(
     # populated by the CLI layer.
     protected_dependencies = [Depends(_require_auth)]
 
-    system = APIRouter(tags=["system"])
-    sessions = APIRouter(prefix="/sessions", tags=["sessions"], dependencies=protected_dependencies)
+    system = build_system_router(
+        control_plane, frontend_dist, _require_auth, protected_dependencies
+    )
     runtime_ops = build_runtime_router(control_plane, protected_dependencies)
     config = build_config_router(control_plane, protected_dependencies)
     setup = build_setup_router(control_plane, protected_dependencies)
-
-    def _service_descriptor() -> dict[str, Any]:
-        return {
-            "service": "Hachi Gateway",
-            "version": "1.0.0",
-            "health": "/health",
-            "readiness": "/readiness",
-            "docs": "/docs",
-        }
-
-    @system.get("/status")
-    async def get_status() -> Any:
-        """Stable home for the service descriptor.
-
-        "/" belongs to the web UI whenever a frontend is mounted, because the URL
-        `hachi serve` prints is the web UI, and a browser there must not get raw JSON.
-        """
-        return _service_descriptor()
-
-    @system.get("/")
-    async def get_root() -> Any:
-        # P-32: with a frontend mounted, "/" is the web UI. This route is
-        # registered before the static mount, so it previously won the match and
-        # every user following the printed "Web UI: http://…" URL got JSON.
-        if frontend_dist is not None:
-            _index = Path(frontend_dist) / "index.html"
-            if _index.is_file():
-                return FileResponse(str(_index))
-        return _service_descriptor()
-
-    @system.get("/health", response_model=HealthResponse)
-    async def get_health() -> Any:
-        return control_plane.health()
-
-    @system.get("/readiness", response_model=ReadinessResponse)
-    async def get_readiness() -> JSONResponse:
-        readiness = control_plane.readiness()
-        status = 200 if readiness["ready"] else 503
-        return JSONResponse(status_code=status, content=readiness)
-
-    @system.get("/capabilities", dependencies=protected_dependencies)
-    async def get_capabilities() -> Any:
-        return control_plane.capabilities()
-
-    @system.get("/models", dependencies=protected_dependencies)
-    async def get_models() -> Any:
-        return control_plane.models()
 
     def _check_session_ownership(session_id: str, caller_hash: str | None) -> None:
         """Enforce C1 session-ownership policy.
@@ -608,434 +453,9 @@ def create_gateway_app(
                 detail="access denied: session is owned by another caller",
             )
 
-    @sessions.post("", response_model=SessionCreateResponse)
-    async def create_session(payload: SessionCreateRequest, request: Request) -> Any:
-        # boot_agent runs MCP subprocess spawns, so move off the event loop so
-        # SSE keepalives and health checks stay responsive during boot.
-        caller_hash = _require_auth(request)
-        result = await anyio.to_thread.run_sync(
-            lambda: control_plane.create_session(
-                client_id=payload.client_id,
-                surface=payload.surface,
-                capabilities=payload.capabilities,
-                protocol_version=payload.protocol_version,
-            )
-        )
-        # C1: stamp ownership immediately after creation so subsequent accesses
-        # are gated.  When auth is disabled caller_hash is None, so skip stamping.
-        if caller_hash is not None:
-            control_plane.set_session_owner(result["session_id"], caller_hash)
-        return result
-
-    @sessions.get("")
-    async def list_sessions(request: Request, limit: int = Query(default=10, ge=1, le=100)) -> Any:
-        # C1: filter sessions so a caller only sees sessions they own.
-        # Legacy sessions (NULL owner) are always returned for backward compat.
-        caller_hash = _require_auth(request)
-        # B5+B7a: offload the SQLite read (now 2 queries instead of 2N) off the
-        # event loop; owner filtering runs inline after (in-memory O(1) dict lookups).
-        all_sessions = await anyio.to_thread.run_sync(lambda: control_plane.recent_sessions(limit))
-        if caller_hash is None:
-            # No-auth mode: return everything.
-            return all_sessions
-
-        # Filter: include the session if the owner is NULL (legacy) or matches caller.
-        def _owned(s: dict[str, Any]) -> bool:
-            sid = s.get("session_id") or s.get("id") or ""
-            if not sid:
-                return True  # can't tell, so include it
-            owner = control_plane.get_session_owner(sid)
-            return owner is None or secrets.compare_digest(owner, caller_hash)
-
-        if isinstance(all_sessions, list):
-            return [s for s in all_sessions if _owned(s)]
-        return all_sessions
-
-    @sessions.get("/{session_id}")
-    async def get_session(session_id: str, request: Request) -> Any:
-        _check_session_ownership(session_id, _require_auth(request))
-        return control_plane.session_state(session_id)
-
-    # Minimal slash-command handler.
-    # Intercepts messages whose text starts with '/' BEFORE the LLM sees them
-    # so that simple meta-commands work even when no agent is booted yet.
-    _SLASH_HELP_TEXT = (
-        "Available slash commands:\n"
-        "  /model: Show the current model and how to change it\n"
-        "  /memory <query>: Search long-term memory\n"
-        "  /remember <fact>: Save a fact to long-term memory\n"
-        "  /help: Show this help text"
+    sessions = build_sessions_router(
+        control_plane, _require_auth, protected_dependencies, _check_session_ownership
     )
-
-    def _build_augmented_prompt(prompt: str, attachment_ids: list[str]) -> str:
-        """Append file-attachment context blocks to *prompt* (graceful: errors skipped)."""
-        if not attachment_ids:
-            return prompt
-        try:
-            from hachi.core.config import get_hachi_paths
-            from hachi.core.storage import FileMetaStore, LocalStorageProvider
-
-            paths = get_hachi_paths()
-            meta_store = FileMetaStore(paths.files_db)
-            storage = LocalStorageProvider(paths.blobs_dir)
-
-            parts: list[str] = []
-            for file_id in attachment_ids[:5]:  # cap at 5 attachments per turn
-                try:
-                    meta = meta_store.get(file_id)
-                    if meta is None:
-                        continue
-                    # Attachment blocks below are injected into the model's context.
-                    # prose: off
-                    if meta.media_type.startswith("image/"):
-                        blob_path = str(paths.blobs_dir / file_id)
-                        parts.append(
-                            f"[Attached image: {meta.name}]\n"
-                            f"(Use the view_image tool with path: {blob_path})"
-                        )
-                    elif meta.extracted_text_ref:
-                        try:
-                            with storage.open(meta.extracted_text_ref) as f:
-                                text = f.read(4096).decode("utf-8", errors="replace")
-                            parts.append(f"[Attached file: {meta.name}]\n{text}")
-                        except Exception:
-                            parts.append(f"[Attached file: {meta.name} — extraction pending]")
-                    else:
-                        parts.append(
-                            f"[Attached file: {meta.name} ({meta.media_type})]"
-                            " — no extracted text yet"
-                        )
-                    # prose: on
-                except Exception:
-                    continue
-            if not parts:
-                return prompt
-            return prompt.rstrip() + "\n\n" + "\n\n".join(parts)
-        except Exception:
-            return prompt
-
-    def _handle_slash_command(session_id: str, prompt: str) -> dict[str, Any] | None:
-        """Return a synthetic assistant response for leading-slash commands, or None.
-
-        Returns None when ``prompt`` is NOT a slash command so the caller can
-        fall through to the normal LLM path unaffected.
-        """
-        stripped = prompt.strip()
-        if not stripped.startswith("/"):
-            return None
-        # Extract the command word (everything up to first whitespace) and the
-        # remainder of the line as the command's argument text.
-        rest = stripped[1:]
-        parts = rest.split(maxsplit=1)
-        word = parts[0].lower() if rest.strip() else ""
-        arg = parts[1].strip() if len(parts) > 1 else ""
-
-        if word == "model":
-            model_name: str
-            provider_kind: str
-            try:
-                from hachi.core.config import load_effective_config as _load_cfg
-
-                cfg = _load_cfg()
-                model_name = cfg.provider.model
-                provider_kind = cfg.provider.kind
-            except Exception:
-                model_name = "unknown"
-                provider_kind = "unknown"
-            reply = (
-                f"Current model: **{model_name}** (provider: {provider_kind})\n\n"
-                "To change the model, go to **Settings → Provider** in the web UI, "
-                "or run `hachi setup --tier lightning` and select a different model."
-            )
-        elif word == "memory":
-            # /memory <query>: real semantic recall, wired to GET /memory/recall's
-            # backing handler so this behaves identically to that endpoint.
-            if not arg:
-                reply = "Usage: `/memory <query>` searches long-term memory for a query."
-            else:
-                try:
-                    hits = control_plane.memory_recall(query=arg, top_k=5)
-                except Exception:
-                    hits = []
-                if not hits:
-                    reply = f"No memory found for “{arg}”."
-                else:
-                    lines = [f"Memory results for “{arg}”:"]
-                    for hit in hits:
-                        content = (
-                            hit.get("content") or hit.get("raw_content") or ""
-                            if isinstance(hit, dict)
-                            else str(hit)
-                        )
-                        if content:
-                            lines.append(f"- {content}")
-                    reply = "\n".join(lines)
-        elif word == "remember":
-            # /remember <fact>: real write, wired to POST /memory/facts' backing
-            # handler (stored in the user_profile collection, like the UI's memory tool).
-            if not arg:
-                reply = "Usage: `/remember <fact>` saves a fact to long-term memory."
-            else:
-                reply = remember_reply(control_plane, arg)
-        elif word == "help":
-            reply = _SLASH_HELP_TEXT
-        else:
-            reply = f"Unknown command `/{word}`. Try /help to see available commands."
-
-        return {"response": reply}
-
-    @sessions.post(
-        "/{session_id}/messages",
-        response_model=SessionMessageResponse,
-        response_model_exclude_none=True,
-    )
-    def post_message(session_id: str, payload: SessionMessageRequest, request: Request) -> Any:
-        _check_session_ownership(session_id, _require_auth(request))
-        # Ingress idempotency: a duplicate POST (client retry, reconnect, or
-        # double-click) carrying the same key replays the prior turn's
-        # response instead of re-running the whole turn (no double spend, no duplicate
-        # side effects). The header wins over the body field; an absent key disables it.
-        idem_key = (request.headers.get("Idempotency-Key") or payload.idempotency_key or "").strip()
-        store = resolve_session_store() if idem_key else None
-        if store is not None:
-            prior = store.get_idempotent_response(session_id, idem_key)
-            if prior is not None:
-                return prior
-        # Intercept slash commands before the LLM.
-        slash_result = _handle_slash_command(session_id, payload.prompt)
-        if slash_result is not None:
-            return slash_result
-        augmented = _build_augmented_prompt(payload.prompt, payload.attachment_ids)
-        result = control_plane.send_message(session_id=session_id, prompt=augmented)
-        # Persist only on success (send_message raises on failure → left retryable).
-        if store is not None:
-            store.save_idempotent_response(session_id, idem_key, result)
-        return result
-
-    @sessions.delete("/{session_id}", response_model=SessionCloseResponse)
-    async def delete_session(session_id: str, request: Request) -> Any:
-        _check_session_ownership(session_id, _require_auth(request))
-        return control_plane.close_session(session_id)
-
-    # POST /sessions/{session_id}/interrupt
-    # Signals the live execution loop to stop at its next iteration boundary so that
-    # a browser Stop button or SSE disconnect actually cancels the server-side turn
-    # instead of only closing the coroutine while the worker thread keeps running.
-    @sessions.post("/{session_id}/interrupt", response_model=SessionInterruptResponse)
-    async def interrupt_session(session_id: str, request: Request) -> Any:
-        """Cancel the in-progress turn for a live session.
-
-        Delivers a cancellation signal to the session's ``ExecutionLoop`` via
-        ``ExecutionLoop.cancel()`` (a thread-safe ``threading.Event``). The current
-        LLM chunk and any in-progress tool call finish first; the loop exits cleanly
-        at the top of the following iteration, preserving message-history integrity.
-
-        Returns ``{"interrupted": true}`` when the signal was delivered to a live
-        session, and ``{"interrupted": false}`` when the session is not live or no
-        in-process runtime is attached. It never returns a 5xx.
-        """
-        _check_session_ownership(session_id, _require_auth(request))
-        return control_plane.interrupt(session_id)
-
-    # POST /sessions/cleanup-empty
-    # Deletes session rows that have no messages (ghost sessions accumulated before
-    # session rows were created lazily).  Requires auth; returns {"removed": <int>}.
-    @sessions.post("/cleanup-empty")
-    async def cleanup_empty_sessions() -> Any:
-        """Delete all empty sessions (no messages) from the SQLite store.
-
-        Safe to call at any time. Sessions that are still booting (in memory with
-        no messages yet) are not affected, because they have no database row yet.
-
-        Returns:
-            ``{"removed": <count>}``, the number of rows deleted.
-        """
-        removed = 0
-        try:
-            from hachi.gateway.shared_services import ProcessSharedServices
-
-            _shared = ProcessSharedServices.instance()
-            if _shared is not None and hasattr(_shared, "session_store"):
-                _store = _shared.session_store
-                if _store is not None and hasattr(_store, "delete_empty_sessions"):
-                    removed = _store.delete_empty_sessions()
-            else:
-                # Fallback: instantiate a fresh store (same DB file).
-                from hachi.core.sessions import SessionStore
-
-                _store = SessionStore()
-                removed = _store.delete_empty_sessions()
-        except Exception:
-            _log.warning("cleanup_empty_sessions: failed to delete empty sessions", exc_info=True)
-        return {"removed": removed}
-
-    # GET /sessions/{session_id}/messages
-    # Returns the durable transcript for a past (or live) session.  Sourced directly
-    # from the SQLite SessionStore so it works even when the session is no longer active.
-    # HTTP 404 when the session_id is unknown or has no persisted messages.
-    @sessions.get("/{session_id}/messages")
-    async def get_session_messages(
-        session_id: str,
-        limit: int = Query(default=200, ge=1, le=1000),
-    ) -> Any:
-        """Return the durable message transcript for *session_id*.
-
-        Sourced from the SQLite ``messages`` table so it works for historical
-        sessions that are no longer active.  Messages are returned in chronological
-        order (oldest first).
-
-        Returns::
-
-            {
-              "session_id": "<id>",
-              "messages": [
-                {"id": <int>, "role": "user"|"assistant"|"tool",
-                 "content": "...", "tool_name": null|"...", "timestamp": "<iso>"},
-                ...
-              ]
-            }
-
-        HTTP 404 when *session_id* is unknown or has no persisted messages.
-        """
-        # B5: session_transcript hits SQLite, so offload to a thread so the event loop
-        # stays free for SSE keepalives during a long message-history fetch.
-        result = await anyio.to_thread.run_sync(
-            lambda: control_plane.session_transcript(session_id=session_id, limit=limit)
-        )
-        if result is None:
-            raise HTTPException(status_code=404, detail=f"Session {session_id!r} not found")
-        return result
-
-    # POST /sessions/{session_id}/permissions/always-allow
-    # The frontend posts to /sessions/current/permissions/always-allow, where "current" is a
-    # sentinel that the server resolves to the most-recently-booted session (or ignores
-    # ownership when running no-auth).  When the literal session_id exists in the connection
-    # map the ownership check applies; for the "current" sentinel we skip it (no session to
-    # own) and delegate resolution to the handler.
-    @sessions.post("/{session_id}/permissions/always-allow")
-    async def post_always_allow(
-        session_id: str, payload: AlwaysAllowRequest, request: Request
-    ) -> Any:
-        """Persist a standing always-allow rule for the given request+action pair.
-
-        The frontend sends ``session_id = "current"`` as a sentinel; the backend
-        resolves it to the active session or persists the rule globally.
-
-        Body: ``{"request": "<tool/path>", "action": "<operation>"}``
-        """
-        caller_hash = _require_auth(request)
-        # Only enforce ownership for real (non-sentinel) session ids.
-        if session_id != "current":
-            _check_session_ownership(session_id, caller_hash)
-        return control_plane.add_always_allow(session_id, payload.request, payload.action)
-
-    @sessions.get("/{session_id}/events", response_model=SessionEventsResponse)
-    async def get_session_events(
-        session_id: str,
-        request: Request,
-        after: int = Query(default=0, ge=0),
-        limit: int = Query(default=100, ge=1, le=500),
-    ) -> Any:
-        _check_session_ownership(session_id, _require_auth(request))
-        # B5: thread the whole call. Historical sessions hit SQLite via
-        # _synthesize_history_events; live sessions use an in-memory slice (minor
-        # thread-hop overhead, acceptable since live callers use SSE not this endpoint).
-        return await anyio.to_thread.run_sync(
-            lambda: control_plane.read_session_events(
-                session_id=session_id, after=after, limit=limit
-            )
-        )
-
-    @sessions.get("/{session_id}/stream")
-    async def stream_session_events(
-        session_id: str,
-        request: Request,
-        after: int = Query(default=0, ge=0),
-        poll_interval: float = Query(default=1.0, ge=0.0, le=10.0),
-        max_idle_cycles: int = Query(default=30, ge=1, le=600),
-    ) -> StreamingResponse:
-        """Server-Sent Events stream of runtime events, used instead of client polling.
-
-        Pushes events as they arrive, then closes after ``max_idle_cycles`` idle
-        polls. An EventSource reconnects on its own, so closing idle streams is cheap.
-        Clients resume with the last ``id`` they saw via the ``after`` query param.
-        """
-        # C1: ownership check before any streaming starts.
-        _check_session_ownership(session_id, _require_auth(request))
-        # Validate up front so unknown-session / unattached-stream surface as proper
-        # HTTP errors instead of mid-stream failures.
-        control_plane.read_session_events(session_id=session_id, after=after, limit=1)
-
-        async def event_stream() -> AsyncIterator[str]:
-            cursor = after
-            idle = 0
-            # Use asyncio.Event to avoid busy-polling.  The event is set
-            # by a short-interval background task that acts as an adaptive timer
-            # rather than a fixed sleep.  When the session just produced events we
-            # wait only 50 ms (tight loop for incremental text); when idle we wait
-            # up to poll_interval seconds, waking early if new events arrive.
-            _wake = asyncio.Event()
-            _wake.set()  # fire immediately on first iteration
-
-            async def _poll_trigger() -> None:
-                """Signal _wake whenever the session has events or at poll_interval."""
-                while True:
-                    await asyncio.sleep(0.05)
-                    _wake.set()
-
-            _trigger_task: asyncio.Task[None] = asyncio.create_task(_poll_trigger())
-
-            yield ": connected\n\n"
-            try:
-                while True:
-                    # Wait for wake signal (set either on first tick or by trigger task).
-                    await _wake.wait()
-                    _wake.clear()
-
-                    if await request.is_disconnected():
-                        # On browser disconnect also cancel the server-side turn so the
-                        # worker thread stops as well as the coroutine awaiting it.
-                        control_plane.interrupt(session_id)
-                        break
-                    try:
-                        batch = control_plane.read_session_events(
-                            session_id=session_id, after=cursor, limit=100
-                        )
-                    except (GatewayProtocolError, GatewayUnavailableError):
-                        # Session was closed (or the runtime detached) mid-stream. The
-                        # response has already started, so end gracefully instead of
-                        # letting the exception abort the connection.
-                        yield "event: closed\ndata: {}\n\n"
-                        break
-                    events = batch.get("events", [])
-                    if events:
-                        idle = 0
-                        for event in events:
-                            cursor = event["sequence"]
-                            yield (
-                                f"id: {event['sequence']}\n"
-                                f"event: {event['event_type']}\n"
-                                f"data: {json.dumps(event)}\n\n"
-                            )
-                    else:
-                        idle += 1
-                        if idle >= max_idle_cycles:
-                            break
-                        yield ": keepalive\n\n"
-                        # Slow down the trigger task when idle to save CPU.
-                        await asyncio.sleep(max(0.0, poll_interval - 0.05))
-            finally:
-                _trigger_task.cancel()
-                try:
-                    await _trigger_task
-                except asyncio.CancelledError:
-                    pass
-
-        return StreamingResponse(
-            event_stream(),
-            media_type="text/event-stream",
-            headers={"X-Accel-Buffering": "no", "Cache-Control": "no-cache"},
-        )
 
     # ------------------------------------------------------------------ #
     # Credential manager (BB-9)
@@ -1051,7 +471,7 @@ def create_gateway_app(
 
     # Per-sender abuse protection for the externally-reachable webhook.
     channel_limiter = RateLimiter(_int_env("HACHI_CHANNEL_RATE_LIMIT", 30), 60.0)
-    channel_allowlist = _parse_allowlist(os.environ.get("HACHI_CHANNEL_ALLOWLIST"))
+    channel_allowlist = _parse_allowlist(read_env("HACHI_CHANNEL_ALLOWLIST"))
     channels_router = build_channels_router(
         control_plane, _require_auth, protected_dependencies, channel_limiter, channel_allowlist
     )
@@ -1067,15 +487,6 @@ def create_gateway_app(
     og_router = build_og_router(control_plane, protected_dependencies)
     authoring_router = build_authoring_router(control_plane, protected_dependencies)
     spend_router = build_spend_router(control_plane, protected_dependencies)
-
-    @system.put("/capabilities/{cap_id}/enabled")
-    async def put_capability_enabled(
-        cap_id: str,
-        payload: CapabilityToggleRequest,
-        _auth: None = Depends(_require_auth),
-    ) -> Any:
-        """Toggle a capability on/off and persist to global config."""
-        return control_plane.set_capability_enabled(cap_id, payload.enabled)
 
     # ==========================================
     # OAuth 2.0 integration routes

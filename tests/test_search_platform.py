@@ -22,8 +22,8 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from hachi.core.providers.search import ExtractResult, SearchProvider, SearchResult
+from hachi.core.providers.search_cache import SearchCache
 from hachi.core.providers.tavily_provider import TavilySearchProvider
-from hachi.core.search_cache import SearchCache
 from hachi.core.security import OutboundRateLimiter, guard_untrusted
 from hachi.tools.search_tools import register_search_tools
 
@@ -73,7 +73,7 @@ class _FakeSearchProvider:
         self.extract_call_count = 0
 
     def capabilities(self) -> set[Any]:
-        from hachi.core.routing.capability import Capability
+        from hachi.core.llm import Capability
 
         return {Capability.WEB_SEARCH}
 
@@ -438,7 +438,7 @@ class TestTavilySearchProvider:
     """Unit tests for TavilySearchProvider with mocked HTTP."""
 
     def test_capabilities_returns_web_search_only(self) -> None:
-        from hachi.core.routing.capability import Capability
+        from hachi.core.llm import Capability
 
         provider = TavilySearchProvider()
         caps = provider.capabilities()
@@ -716,7 +716,7 @@ class TestTavilyLiveReload:
                 "hachi.core.providers.registry.ProviderRegistry"
             ) as MockReg,
             __import__("unittest.mock", fromlist=["patch"]).patch(
-                "hachi.gateway.orchestrator._register_search_tools_for"
+                "hachi.gateway.orchestrator.register_search_tools_for"
             ) as mock_register,
         ):
             MockReg.from_config.return_value = fake_registry
@@ -738,7 +738,7 @@ class TestTavilyLiveReload:
                 "hachi.core.providers.registry.ProviderRegistry"
             ) as MockReg,
             __import__("unittest.mock", fromlist=["patch"]).patch(
-                "hachi.gateway.orchestrator._register_search_tools_for"
+                "hachi.gateway.orchestrator.register_search_tools_for"
             ) as mock_register,
         ):
             MockReg.from_config.return_value = fake_registry
@@ -759,10 +759,10 @@ class TestTavilyLiveReload:
 def test_search_tools_use_the_search_settings_from_the_settings_file() -> None:
     # BB-165: boot and reload passed no config, and the fallback read a settings
     # attribute that never existed, so [search] limits were always the defaults.
+    from hachi.core.agent import ToolRegistry
     from hachi.core.config import get_hachi_paths
     from hachi.core.llm import ToolCall
-    from hachi.core.loop import ToolRegistry
-    from hachi.gateway.orchestrator import _register_search_tools_for
+    from hachi.tools.search_tools import register_search_tools_for
 
     settings_file = get_hachi_paths().global_config_toml
     settings_file.parent.mkdir(parents=True, exist_ok=True)
@@ -771,7 +771,7 @@ def test_search_tools_use_the_search_settings_from_the_settings_file() -> None:
     provider = _FakeSearchProvider(search_results=[result])
     registry = ToolRegistry()
 
-    _register_search_tools_for(provider, registry, None)
+    register_search_tools_for(provider, registry, None)
     registry.execute(ToolCall(id="1", name="web_search", input={"query": "first"}))
     second = registry.execute(ToolCall(id="2", name="web_search", input={"query": "second"}))
 

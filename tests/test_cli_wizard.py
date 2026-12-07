@@ -557,7 +557,7 @@ def test_cli_quickstart_custom_provider_scripted(tmp_path: Path, monkeypatch) ->
     """The scripted path: --provider custom --base-url ... --model ... --yes."""
     paths = _paths(tmp_path)
     monkeypatch.setattr("hachi.cli.wizard.get_hachi_paths", lambda: paths)
-    monkeypatch.setattr("hachi.cli.main.ensure_workspace", lambda: None)
+    monkeypatch.setattr("hachi.cli.commands.onboarding.ensure_workspace", lambda: None)
 
     res = runner.invoke(
         app,
@@ -586,7 +586,7 @@ def test_cli_quickstart_custom_provider_scripted(tmp_path: Path, monkeypatch) ->
 def test_cli_quickstart_custom_provider_requires_an_endpoint(tmp_path: Path, monkeypatch) -> None:
     paths = _paths(tmp_path)
     monkeypatch.setattr("hachi.cli.wizard.get_hachi_paths", lambda: paths)
-    monkeypatch.setattr("hachi.cli.main.ensure_workspace", lambda: None)
+    monkeypatch.setattr("hachi.cli.commands.onboarding.ensure_workspace", lambda: None)
 
     res = runner.invoke(app, ["quickstart", "--provider", "custom", "--yes"])
     assert res.exit_code != 0
@@ -596,7 +596,7 @@ def test_cli_quickstart_custom_provider_requires_an_endpoint(tmp_path: Path, mon
 def test_cli_quickstart_rejects_unsafe_endpoint_scheme(tmp_path: Path, monkeypatch) -> None:
     paths = _paths(tmp_path)
     monkeypatch.setattr("hachi.cli.wizard.get_hachi_paths", lambda: paths)
-    monkeypatch.setattr("hachi.cli.main.ensure_workspace", lambda: None)
+    monkeypatch.setattr("hachi.cli.commands.onboarding.ensure_workspace", lambda: None)
 
     res = runner.invoke(
         app,
@@ -629,12 +629,12 @@ def test_quickstart_serve_action_passes_real_values_not_typer_sentinels(
     """
     import inspect
 
-    from hachi.cli import main as main_mod
+    from hachi.cli.commands import onboarding
     from hachi.cli.wizard import WizardResult
 
     paths = _paths(tmp_path)
     monkeypatch.setattr("hachi.cli.wizard.get_hachi_paths", lambda: paths)
-    monkeypatch.setattr("hachi.cli.main.ensure_workspace", lambda: None)
+    monkeypatch.setattr("hachi.cli.commands.onboarding.ensure_workspace", lambda: None)
     monkeypatch.setattr(
         "hachi.cli.wizard.run_guided_setup",
         lambda **_kw: WizardResult(
@@ -647,15 +647,15 @@ def test_quickstart_serve_action_passes_real_values_not_typer_sentinels(
         ),
     )
 
-    original_serve = main_mod.serve
+    original_serve = onboarding.serve
     captured: dict[str, object] = {}
 
     def spy(*args: object, **kwargs: object) -> None:
         bound = inspect.signature(original_serve).bind(*args, **kwargs)
         captured.update(bound.arguments)
 
-    monkeypatch.setattr(main_mod, "serve", spy)
-    main_mod._run_quickstart_wizard()
+    monkeypatch.setattr(onboarding, "serve", spy)
+    onboarding._run_quickstart_wizard()
 
     assert captured == {"host": "127.0.0.1", "port": 8787, "no_frontend": False}, (
         f"quickstart handed serve() {captured!r}; the gateway host then reached "
@@ -668,7 +668,7 @@ def test_cli_init_and_quickstart_non_interactive(
 ) -> None:
     paths = _paths(tmp_path)
     monkeypatch.setattr("hachi.cli.wizard.get_hachi_paths", lambda: paths)
-    monkeypatch.setattr("hachi.cli.main.ensure_workspace", lambda: None)
+    monkeypatch.setattr("hachi.cli.commands.onboarding.ensure_workspace", lambda: None)
 
     for cmd in ("quickstart", "init"):
         res = runner.invoke(
@@ -717,17 +717,17 @@ def test_cli_doctor_fix_triggers_wizard_when_setup_needed(
             return {"anthropic_env": False}
 
     called = {"wizard": 0}
-    monkeypatch.setattr("hachi.cli.main.get_hachi_paths", lambda: fake_paths)
-    monkeypatch.setattr("hachi.cli.main.load_effective_config", lambda: fake_config)
-    monkeypatch.setattr("hachi.cli.main.OnboardingService", FakeService)
+    monkeypatch.setattr("hachi.cli.commands.diagnostics.get_hachi_paths", lambda: fake_paths)
+    monkeypatch.setattr("hachi.cli.commands.diagnostics.load_effective_config", lambda: fake_config)
+    monkeypatch.setattr("hachi.cli.commands.diagnostics.OnboardingService", FakeService)
     monkeypatch.setattr(
-        "hachi.cli.main.create_default_secret_store",
+        "hachi.cli.commands.diagnostics.create_default_secret_store",
         lambda paths=None: SimpleNamespace(
             healthcheck=lambda: {"backend": "memory", "status": "ok"}
         ),
     )
     monkeypatch.setattr(
-        "hachi.cli.main._run_quickstart_wizard",
+        "hachi.cli.commands.diagnostics._run_quickstart_wizard",
         lambda **_kw: called.__setitem__("wizard", called["wizard"] + 1),
     )
 

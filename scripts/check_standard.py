@@ -85,11 +85,15 @@ METRIC = re.compile(r"\((\d+) > (\d+)\)")
 # Comments that ERA001 (commented-out code) misreads as code: the repo's pragmas, such
 # as `# prose: off`, and route labels, such as `# POST /sessions/{session_id}/cancel`.
 NOT_CODE = re.compile(r"#\s*(?:(?:prose|standard):|(?:GET|POST|PUT|PATCH|DELETE)\s+/)")
-# One finding, an import used only for typing, that ruff files under the module's
-# kind: TC001 when the module resolves to the repo, TC002 when it doesn't (as the old
-# path of a moved module doesn't), and TC003 for the standard library (BB-164).
-TYPING_ONLY_IMPORT = frozenset({"TC001", "TC002", "TC003"})
-TYPING_ONLY_IMPORT_KEY = "TC001,TC002,TC003"
+# Rules that report one finding under a code chosen by where the code sits, so a
+# move can change the code without changing the finding. Each group counts as one:
+# - an import used only for typing is TC001 when its module resolves to the repo,
+#   TC002 when it doesn't (as the old path of a moved module doesn't), and TC003 for
+#   the standard library (BB-164);
+# - a missing return annotation is ANN201 in a public module and ANN202 in a private
+#   one, such as a module moved into a package as `_loop.py` (BB-166).
+SAME_FINDING_GROUPS = (("TC001", "TC002", "TC003"), ("ANN201", "ANN202"))
+SAME_FINDING = {code: ",".join(group) for group in SAME_FINDING_GROUPS for code in group}
 
 
 # Scope
@@ -286,10 +290,13 @@ def complexity_findings(versions: list[Version]) -> list[Finding]:
     """Check that no function gets a new or worse size or complexity finding.
 
     A function is compared with its own version in the same file. Only a function
-    that left its old file can match a finding from another changed file.
+    that left its old file can match a finding from another changed file. A method
+    that moved to another class (a class split into mixins) matches by its own name,
+    when exactly one function of that name left (BB-167).
     """
     per_file: dict[int, dict[tuple[str, str], int]] = {}
     moved: dict[tuple[str, str], int] = {}
+    left_by_name: dict[str, set[str]] = {}
     for i, v in enumerate(versions):
         old_path = v.change.old_path
         if v.before is None or not old_path or not is_python(old_path):
@@ -297,6 +304,8 @@ def complexity_findings(versions: list[Version]) -> list[Finding]:
         found = {key: value for key, (value, _) in complexity(v.before, old_path).items()}
         per_file[i] = found
         remaining = set(qualnames(v.after).values()) if v.after is not None else set()
+        for qualname in set(qualnames(v.before).values()) - remaining:
+            left_by_name.setdefault(qualname.rsplit(".", 1)[-1], set()).add(qualname)
         for key, value in found.items():
             if key[1] not in remaining:
                 moved[key] = max(moved.get(key, 0), value)
@@ -307,6 +316,9 @@ def complexity_findings(versions: list[Version]) -> list[Finding]:
         own = per_file.get(i, {})
         for (rule, name), (value, limit) in complexity(v.after, v.change.path).items():
             old = own.get((rule, name), moved.get((rule, name)))
+            sources = left_by_name.get(name.rsplit(".", 1)[-1], set())
+            if old is None and len(sources) == 1:
+                old = moved.get((rule, next(iter(sources))))
             allowance = SIZE_ALLOWANCE if rule == STATEMENTS_RULE else 0
             if old is not None and value <= old + allowance:
                 continue
@@ -326,9 +338,9 @@ def rule_counts(source: str, path: str) -> Counter[str]:
     """Count the findings per rule from the rule groups the standard adds.
 
     ERA001 (commented-out code) misreads some comments as code, such as pragmas and
-    route labels (see ``NOT_CODE``), so its findings on those lines don't count. The
-    three rules for an import used only for typing count as one (see
-    ``TYPING_ONLY_IMPORT``).
+    route labels (see ``NOT_CODE``), so its findings on those lines don't count. Rules
+    that report one finding under a code that depends on where the code sits count as
+    one (see ``SAME_FINDING``).
     """
     lines = source_lines(source)
     counts: Counter[str] = Counter()
@@ -339,7 +351,7 @@ def rule_counts(source: str, path: str) -> Counter[str]:
         line = lines[row - 1] if 0 < row <= len(lines) else ""
         if code == "ERA001" and NOT_CODE.search(line):
             continue
-        counts[TYPING_ONLY_IMPORT_KEY if code in TYPING_ONLY_IMPORT else code] += 1
+        counts[SAME_FINDING.get(code, code)] += 1
     return counts
 
 

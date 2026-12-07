@@ -1165,7 +1165,7 @@ class GatewayControlPlane:
 
         Fetches directly from the SQLite ``messages`` table via the
         ``_get_session_messages`` callback (wired from
-        :meth:`~hachi.cli.main._InProcessGatewayRuntime.session_messages`).
+        :meth:`~hachi.cli.gateway_runtime._InProcessGatewayRuntime.session_messages`).
 
         The caller (HTTP layer) converts ``None`` to HTTP 404.
 
@@ -1250,9 +1250,8 @@ class GatewayControlPlane:
         if self._validate_routing_handler is not None:
             return self._validate_routing_handler(default_model, capabilities)
         try:
-            from hachi.core.routing.policy import RoutingPolicy
-            from hachi.core.routing.registry import ModelRegistry
-            from hachi.core.routing.validate import validate_routing as _validate
+            from hachi.core.llm import ModelRegistry, RoutingPolicy
+            from hachi.core.llm import validate_routing as _validate
 
             policy = RoutingPolicy(
                 default_model=default_model,

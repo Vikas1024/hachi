@@ -158,7 +158,7 @@ Decided/Changed.
 - 8b model: documented tiered trust in `docs/reference/og-security.md`: Tier 1 engine-enforced, never-agent-writable (`device-permissions.og`, `brain.og`); Tier 2 advisory bundled skills; Tier 3 agent-writable (`learned/*.og`, `mcp-*.og`, guard-scanned + linted on write).
   Recommendation: engine should refuse `upsert_skill` targeting core/system names.
 - 8a/8b fix: `upsert_skill` write made atomic (temp + `os.replace`).
-- 8c versioning: new `core/og_history.py`: append-only `<skills_dir>/.og-history/<name>.jsonl` (`{version, utc-timestamp, author: human|agent, summary, sha256, content}`), wired into `upsert_skill` (author=`agent`).
+- 8c versioning: new `core/skills/_og_history.py`: append-only `<skills_dir>/.og-history/<name>.jsonl` (`{version, utc-timestamp, author: human|agent, summary, sha256, content}`), wired into `upsert_skill` (author=`agent`).
   CLI `hachi og rollback <name> --version N` (wave 2, records author=`human`).
   UI history view (wave 2 / tracked TODO).
 
@@ -392,7 +392,7 @@ The goal is trust; an assistant that *acts on your behalf* must never do so twic
 Three independent auditors flagged the same hole: no idempotency anywhere a side effect happens.
 Closed in three layers.
 
-### Outbound messaging dedup (`core/idempotency.py` + `tools/messaging_tools.py`)
+### Outbound messaging dedup (`core/agent/_idempotency.py` + `tools/messaging_tools.py`)
 - Found: the 4 `send_*` tools (Slack/Discord/WhatsApp/Telegram) had zero dedup, so an LLM retry, the 4-worker tool pool, or a turn resume re-sends the identical message.
 - Changed: new `IdempotencyGuard` (thread-safe, TTL, `begin`/`finish`/`abort`; mirrors the `lease_manager` house style but caches+replays the prior success result).
   Wired into all four tools.
@@ -472,7 +472,7 @@ Verification: consolidated workstream run 155 passed / 0 failed; `ruff` + `mypy`
   Gap: the running container has not been hit with a real browser request locally; the proxy/token/SSE wiring is asserted structurally + mirrors the proven dev proxy.
 
 ### Google Workspace config resolution (2026-06-24, user-reported: "configured in .env but does it work?")
-- Found (proven by reproduction): `core/oauth.py` captured the OAuth client id/secret as module-level globals at import time: `GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID")`.
+- Found (proven by reproduction): `integrations/oauth.py` captured the OAuth client id/secret as module-level globals at import time: `GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID")`.
   So a value present in `.env` but merged into the environment *after* this module was first imported (a different import order, a non-CLI entrypoint, or a `.env` in a directory the loader didn't read) was never seen: every Google tool failed "Missing GOOGLE_CLIENT_ID" despite being configured.
   Two compounding gaps: (a) `register_google_tools` gated the real-vs-stub decision on bare `os.environ`, and (b) `hachi setup` persists keys to `config_dir/.env`, but the startup loader only read `cwd/.env`, so a wizard-configured credential was written to disk and never loaded next run.
 - Changed (three layers, so "configure → it works" is reliably true):
@@ -506,7 +506,7 @@ Both closed:
 - Tests (8): `test_google_idempotency.py` (6: keyed-post replays/sends-once, no-key never dedups, failure retryable, distinct keys, + 2 `send_email` leaf-level dedup/distinct) + 1 headless-guard + hermetic fixes.
   Full Google/OAuth/gateway regression green; `ruff` clean; zero new mypy errors (oauth 19→19, cli/main 121→121; client.py actually 5→4).
 
-### Hot-path model tiering (`core/routing/classifier.py` + `core/loop.py`)
+### Hot-path model tiering (`core/llm/_routing/classifier.py` + `core/agent/_loop.py`)
 
 - Found: `ExecutionLoop.__init__` stores `self.router` (optional `ModelRouter`) but `self.router` is never used in the generate path.
   Both `_generate_with_retry` and `_stream_generate` always call `self.llm_client`, the fixed default client.
@@ -514,7 +514,7 @@ Both closed:
 
 - Changed:
 
-  1. `src/hachi/core/routing/classifier.py` (new): Pure `classify_turn_capability(user_input: str) -> Capability` function.
+  1. `src/hachi/core/llm/_routing/classifier.py` (new): Pure `classify_turn_capability(user_input: str) -> Capability` function.
      No LLM calls.
      Rules (top-to-bottom, first match wins):
      - LONG\_CONTEXT: prompt ≥ 16 000 chars (~4 000 tokens) OR long-doc phrase detected ("entire file", "whole codebase", "all pages", "full document", etc.).
@@ -523,7 +523,7 @@ Both closed:
      - REASONING: analytical phrase detected (`step by step`, `explain`, `analyse`/`analyze`, `compare`, `evaluate`, `pros and cons`, `trade-off`, `why`, `reasoning`, `cause`, `because`, `therefore`, `conclusion`) and prompt is ≥ 200 chars (short "why?" stays default).
      - REASONING (default): all other turns (REASONING is the widest capability net: all Anthropic models support it so the router always has candidates).
 
-  2. `src/hachi/core/loop.py`:
+  2. `src/hachi/core/agent/_loop.py`:
      - Added `self._turn_client: BaseLLMClient = llm_client` instance attribute (set in `__init__`, default = `llm_client` so router=None path is byte-for-byte unchanged).
      - Added `_resolve_turn_client(user_input)` method: calls `router.new_turn()` (clears the router's sticky-route cache), calls `classify_turn_capability(user_input)`, then `router.select(capability)`.
        On `NoRouteError` or any routing exception: logs at DEBUG and falls back to `llm_client`.
@@ -542,9 +542,9 @@ Both closed:
 
 - Verify (2026-06-24):
   - `uv run pytest tests/test_hot_path_routing.py tests/test_e2e_loop.py tests/test_routing_compat.py tests/test_routing_router.py tests/test_routing_capability.py tests/test_routing_policy.py tests/test_provider_registry.py tests/test_routing_registry.py -q` → 119 passed / 0 failed.
-  - `uv run ruff check src/hachi/core/loop.py src/hachi/core/routing/classifier.py tests/test_hot_path_routing.py` → All checks passed.
+  - `uv run ruff check src/hachi/core/agent/_loop.py src/hachi/core/llm/_routing/classifier.py tests/test_hot_path_routing.py` → All checks passed.
   - `uv run ruff format --check` (same three files) → already formatted / clean.
-  - `uv run mypy src/hachi/core/loop.py --ignore-missing-imports` → 10 errors (baseline = 10, no new errors introduced).
+  - `uv run mypy src/hachi/core/agent/_loop.py --ignore-missing-imports` → 10 errors (baseline = 10, no new errors introduced).
   - `uv run mypy src/hachi/gateway/orchestrator.py --ignore-missing-imports` → 34 errors (baseline = 34, untouched).
 
 ### Enforce the daily spend cap
@@ -552,7 +552,7 @@ Both closed:
 Found.
 `max_daily_cost_usd` was declared in `LimitSettings` (`core/config/_settings.py`), displayed in the CLI `/spend/daily` route (`cli/main.py`), and stored in the daily ledger via `SessionStore.record_daily_cost`, but never read back to block a turn.
 `get_daily_spend` had exactly one caller (the display path).
-The per-session and per-turn caps in `core/loop.py` were enforced (`_budget_exceeded` / `_turn_budget_exceeded`) but the calendar-day cap was silently ignored.
+The per-session and per-turn caps in `core/agent/_loop.py` were enforced (`_budget_exceeded` / `_turn_budget_exceeded`) but the calendar-day cap was silently ignored.
 
 Changed.
 - `src/hachi/gateway/orchestrator.py` (three minimal edits):
@@ -625,7 +625,7 @@ The `resilient_call` / `HealthRecorder` / `RetryPolicy` machinery in `core/resil
 When an MCP transport error occurred, `call_tool` returned an English string (`"Error: No response from MCP server '...'"`) that the loop treated as a successful tool result (`is_error=False`), hiding failures from the LLM and the operator view.
 
 Decided/Changed.
-1. Added to `src/hachi/core/mcp_client.py`:
+1. Added to `src/hachi/core/mcp/_client.py`:
    - Three new imports at top: `MCPError`, `HealthRecorder + RetryPolicy + resilient_call`.
    - `_MCPTimeoutError(TimeoutError)`: private exception for transport-dead/no-response cases; `TimeoutError` base ensures `resilience._is_transient` recognizes it as retryable without coupling `MCPError` (which can be non-retryable protocol errors) into the transient-detection path.
    - Three new attributes in `MCPServerConnection.__init__`: `_retry_policy`, `_health_recorder`, `_reconnect_lock`, all scoped per connection so one dead server's breaker is invisible to peers.
@@ -639,7 +639,7 @@ Decided/Changed.
 Secondary error-surfacing (done, partial).
 Before this change, a tool failure returned a success-looking string (`is_error=False`).
 After this change, `call_tool` raises `MCPError` on all failure paths.
-The execution loop in `core/loop.py` already catches any `Exception` from `registry.execute(tool_call)` and returns `(error_string, is_error=True, None)`, which the loop encodes as `{"is_error": True}` on the `tool_result` block, which is visible to the LLM and the operator.
+The execution loop in `core/agent/_loop.py` already catches any `Exception` from `registry.execute(tool_call)` and returns `(error_string, is_error=True, None)`, which the loop encodes as `{"is_error": True}` on the `tool_result` block, which is visible to the LLM and the operator.
 The full structured `{ok, code, message, retryable}` envelope refactor (cross-cutting, all tool types) is deferred as a follow-up.
 
 Why.
@@ -652,9 +652,9 @@ The successful path is byte-for-byte identical to the old `call_tool` (same retu
 Verify.
 ```
 PYTHONPATH=src uv run --with pytest --no-project pytest tests/test_mcp_resilience.py tests/test_mcp_transport_and_config.py tests/test_mcp_client_timeout.py tests/test_mcp_injection_guard.py -q
-uv run ruff check src/hachi/core/mcp_client.py tests/test_mcp_resilience.py
-uv run ruff format --check src/hachi/core/mcp_client.py tests/test_mcp_resilience.py
-uv run mypy src/hachi/core/mcp_client.py src/hachi/core/resilience.py src/hachi/core/errors.py --ignore-missing-imports   # 0 errors across all three
+uv run ruff check src/hachi/core/mcp/_client.py tests/test_mcp_resilience.py
+uv run ruff format --check src/hachi/core/mcp/_client.py tests/test_mcp_resilience.py
+uv run mypy src/hachi/core/mcp/_client.py src/hachi/core/resilience.py src/hachi/core/errors.py --ignore-missing-imports   # 0 errors across all three
 ```
 
 ### Apply the compaction summary back into history
@@ -1634,7 +1634,7 @@ Limitations.
 - Cache-token fields (`cache_read_tokens`, `cache_creation_tokens`) are NOT parsed from the OpenAI streaming usage chunk (OpenAI does not return them in the same way Anthropic does); this is symmetric with the non-streaming `generate` path and left as a potential follow-up.
 
 Files changed.
-- `src/hachi/core/llm.py`: `__init__` (new `stream_usage` param + `_stream_usage` attr), `generate_stream` (two lines: opt-in block after `payload["stream"] = True`), `create_llm_client` (read `stream_usage` from config + thread to all 4 construction sites).
+- `src/hachi/core/llm/_client.py`: `__init__` (new `stream_usage` param + `_stream_usage` attr), `generate_stream` (two lines: opt-in block after `payload["stream"] = True`), `create_llm_client` (read `stream_usage` from config + thread to all 4 construction sites).
 - `tests/test_streaming.py`: updated `_make_openai_client()` to set `_stream_usage = True` (mirrors `__init__` default; required because the helper uses `__new__`), added 4 new tests: `test_openai_stream_default_sends_stream_options`, `test_openai_stream_opt_out_omits_stream_options`, `test_openai_stream_usage_captured_from_final_chunk`, `test_openai_stream_no_usage_chunk_returns_zeros`.
 
 Verification output.
@@ -1646,10 +1646,10 @@ uv run pytest tests/test_streaming.py -q
 uv run pytest tests/ -q -k "llm or openai or stream or usage or cost"
 # 195 passed, 3584 deselected in 43.44s
 
-uv run ruff check src/hachi/core/llm.py tests/test_streaming.py
+uv run ruff check src/hachi/core/llm/_client.py tests/test_streaming.py
 # All checks passed!
 
-uv run mypy src/hachi/core/llm.py --ignore-missing-imports
+uv run mypy src/hachi/core/llm/_client.py --ignore-missing-imports
 # Success: no issues found in 1 source file
 ```
 

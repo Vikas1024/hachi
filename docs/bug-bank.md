@@ -45,7 +45,7 @@ If nothing locks the bug yet, write "none yet" and note that a regression test s
   A real attempt to do this caused a cascade and was reverted.
 - Avoid: keep `.env` loading at the CLI entry edge only.
   `cli/main.py::_load_dotenv_into_environ()` runs at CLI import but is gated by `HACHI_DISABLE_DOTENV_AUTOLOAD=1` (conftest sets it).
-  Core code (`core/oauth.py`, `core/llm.py`, `tools/google_tools.py`) resolves credentials lazily at call time, so never add a library or core import-time autoload.
+  Core code (`integrations/oauth.py`, `core/llm/_client.py`, `tools/google_tools.py`) resolves credentials lazily at call time, so never add a library or core import-time autoload.
 - Locked by: `tests/test_dotenv_hermeticity.py` (the guard works + conftest defaults the flag to `"1"`); lazy call-time readers in core.
   Related: BB-8.
 
@@ -310,7 +310,7 @@ If nothing locks the bug yet, write "none yet" and note that a regression test s
 ### BB-27: `claude-opus-4` family mispriced 3× (legacy `claude-3-opus` rate)
 
 - Symptom: the web UI / `/spend` showed ~3× the true cost for any turn that ran on an Opus-4 model; spend felt inexplicably high.
-- Root cause: `core/cost.py` `MODEL_PRICING` and `core/routing/descriptor.py` `BUNDLED_MODEL_DEFAULTS` both priced `claude-opus-4` and `claude-opus-4-8` at `(15.0, 75.0)`, the legacy Claude-3-Opus rate.
+- Root cause: `core/llm/_cost.py` `MODEL_PRICING` and `core/llm/_routing/descriptor.py` `BUNDLED_MODEL_DEFAULTS` both priced `claude-opus-4` and `claude-opus-4-8` at `(15.0, 75.0)`, the legacy Claude-3-Opus rate.
   Current Opus (4.5+) is `$5/$25` per MTok, so every Opus turn's estimated cost was inflated 3×.
 - Avoid: price current Opus at `(5.0, 25.0)`; keep the two pricing tables in sync (the parity guard in `tests/test_routing_registry.py::TestPricingParity` enforces it).
   When adding a model variant, verify against Anthropic's published per-MTok pricing.
@@ -450,12 +450,12 @@ If nothing locks the bug yet, write "none yet" and note that a regression test s
 
 - Symptom: every call to `record_background_usage`/`record_voice_usage` (fact extraction, durable session titling, voice STT/TTS spend) opened a brand-new `SessionStore()`, running full schema init and migrations, and never closed it.
   On Windows this holds `sessions.db-wal`/`-shm` file handles open indefinitely, compounding over the life of a long-running gateway process.
-- Root cause: both functions in `src/hachi/core/cost.py` tried `from hachi.gateway.orchestrator import _get_session_store` inside a `try/except Exception`, but `_get_session_store` has never existed in `hachi.gateway.orchestrator` (the real process-wide accessor pattern lives in `hachi.gateway.fastapi_app._resolve_session_store`, which goes through `ProcessSharedServices.instance()`).
+- Root cause: both functions in `src/hachi/core/llm/_cost.py` tried `from hachi.gateway.orchestrator import _get_session_store` inside a `try/except Exception`, but `_get_session_store` has never existed in `hachi.gateway.orchestrator` (the real process-wide accessor pattern lives in `hachi.gateway.fastapi_app._resolve_session_store`, which goes through `ProcessSharedServices.instance()`).
   The import always raised `ImportError`, which the broad `except` swallowed, so the code silently fell through to the fallback branch on every call and the fallback `SessionStore()` was never shut down.
-- Fix: added `_get_shared_session_store()` in `cost.py`.
+- Fix: added `_get_shared_session_store()` in `cost.py` (now `llm/_cost.py`).
   It mirrors `hachi.core.runtime.resume._get_process_bus()`'s established pattern of lazily importing `ProcessSharedServices` from `hachi.gateway.shared_services` (not `orchestrator`) and reading `.session_store` off the singleton via `getattr`.
   Both call sites now wrap the fallback `SessionStore()` in `try/finally: fallback_store.shutdown()` so the connection is always closed when no shared store exists.
-  Updated the frozen import-linter seam in `pyproject.toml` from `"hachi.core.cost -> hachi.gateway.orchestrator"` to `"hachi.core.cost -> hachi.gateway.shared_services"` to match.
+  Updated the frozen import-linter seam in `pyproject.toml` from `"hachi.core.cost -> hachi.gateway.orchestrator"` to `"hachi.core.cost -> hachi.gateway.shared_services"` to match (today `"hachi.core.llm._cost -> hachi.gateway.shared_services"`).
 - Avoid: any core-adjacent code that opens a short-lived, non-shared `SessionStore()` (or any other object owning a raw `sqlite3` connection) as a fallback must wrap the call in `try/finally: store.shutdown()`.
   Never reference a gateway symbol by name without grepping to confirm it actually exists there first.
   A broad `except Exception` around the lookup will hide an `ImportError` forever and silently downgrade every call to the "no shared store" path.
@@ -519,17 +519,17 @@ If nothing locks the bug yet, write "none yet" and note that a regression test s
 
 - Symptom: found in the production audit.
   `MemoryManager._history` is protected by a `_history_lock`, but that lock was only ever taken inside `_sliding_window_compact()`'s reassignment and `_apply_summary_to_history()`'s placeholder scan.
-  `add_message()` (the append on every live turn), `apply_pending_compaction()` (the deferred skill-switch compaction meant to run "between turns"), and the `history` property (handed by reference to the LLM provider in `core/loop.py`) all read or mutated `self._history` with no lock at all.
+  `add_message()` (the append on every live turn), `apply_pending_compaction()` (the deferred skill-switch compaction meant to run "between turns"), and the `history` property (handed by reference to the LLM provider in `core/agent/_loop.py`) all read or mutated `self._history` with no lock at all.
   If a background compaction (`_sliding_window_compact`, lock-holding) and the deferred `apply_pending_compaction` (lock-free) ever ran concurrently (for example, a live turn's `add_message()` trips the token/count-based sliding-window compaction on one path while `prepare_for_turn()` calls `apply_pending_compaction()` for a still-pending skill switch on another), both replace `self._history` wholesale (`self._history = <new list>`), so whichever reassignment lands second silently discards the other's result (last-writer-wins on the list reference, not a merge).
   This can drop an entire tool_use/tool_result pair the other thread had already retained, which the Anthropic API rejects with a 400 (or worse, silently corrupts context if only one side of the pair survives).
 - Root cause: locking discipline was inconsistent, not absent.
   One compaction path (`_sliding_window_compact`) was correctly guarded, but a second, differently shaped read-modify-reassign of the same list (`apply_pending_compaction`) and the primary writer (`add_message`) were not, so the lock provided no real mutual exclusion for the actual race the audit describes.
-  The `history` property also returned the live list object by reference rather than a point-in-time snapshot, so a caller (for example, `core/loop.py` building `gen_kwargs["messages"]` before a streaming LLM call) could be handed a reference that a background thread later reassigns or whose retained Message objects a background thread mutates in place.
+  The `history` property also returned the live list object by reference rather than a point-in-time snapshot, so a caller (for example, `core/agent/_loop.py` building `gen_kwargs["messages"]` before a streaming LLM call) could be handed a reference that a background thread later reassigns or whose retained Message objects a background thread mutates in place.
 - Fix: `src/hachi/core/memory/_session.py`:
   - `add_message()` now appends under `with self._history_lock:`.
   - `apply_pending_compaction()` now performs the boundary lookup, the old-messages read, and the final reassignment as one atomic critical section under `with self._history_lock:`, matching `_sliding_window_compact`'s existing shape.
     The task-ledger append (which has its own append-only semantics and isn't part of the `_history` invariant) stays outside the lock to keep the held time minimal.
-  - The `history` property now returns `list(self._history)` (a shallow snapshot copy taken under `_history_lock`) instead of the live list reference, so `core/loop.py` (and any other reader) always gets a consistent, point-in-time view that a concurrent compaction cannot reassign out from under it.
+  - The `history` property now returns `list(self._history)` (a shallow snapshot copy taken under `_history_lock`) instead of the live list reference, so `core/agent/_loop.py` (and any other reader) always gets a consistent, point-in-time view that a concurrent compaction cannot reassign out from under it.
 - Avoid: every read and every write of `MemoryManager._history` must hold `_history_lock` for the entire read-modify-write.
   A lock that only some of the mutators respect provides no real protection.
   Any public accessor that hands `_history` to a caller outside the class (especially one that survives past the call, like a provider request body) must return a locked snapshot copy, never the live list reference.
@@ -538,7 +538,7 @@ If nothing locks the bug yet, write "none yet" and note that a regression test s
 ### BB-46: Resilience/routing subsystem was decorative: breaker never re-opened, router health never updated, stream failover could double-bill, provider inference was hardcoded
 
 - Symptom: found in the production audit.
-  Four related but distinct correctness gaps in `core/resilience.py` / `core/routing/router.py`:
+  Four related but distinct correctness gaps in `core/resilience.py` / `core/llm/_routing/router.py`:
   1. A circuit breaker that transitioned `open` → `half_open` after cooldown and then failed its recovery probe stayed stuck in `half_open` forever instead of reopening.
      `HealthRecorder.record_failure()`'s only breaker-opening guard was `self._breaker == "closed"` (old code), so a still-broken provider kept receiving probe traffic indefinitely.
   2. `AIProvider.update_health()` (defined on both `AnthropicProvider` and `OpenAICompatProvider`) had zero real callers repo-wide: grep confirmed only the two method definitions, no invocations.
@@ -550,7 +550,7 @@ If nothing locks the bug yet, write "none yet" and note that a regression test s
 - Fix:
   1. `HealthRecorder.record_failure()` (`src/hachi/core/resilience.py`) now checks `self._breaker == "half_open"` first and reopens immediately on any failed probe (bypassing the consecutive-failure threshold, since one failed probe during recovery testing is decisive), falling through to the original `closed` → `open` threshold check otherwise.
   2. `HealthRecorder.__init__` gained an optional `on_update: Callable[[ProviderHealth], None] | None` sink, invoked via a new `_notify()` helper (called outside the lock) at the end of both `record_success` and `record_failure`.
-     `ModelRouter._get_recorder` (`src/hachi/core/routing/router.py`) now resolves the owning provider via `self._providers.get_by_name(provider_name)` and wires its `update_health` method (if present) as that sink.
+     `ModelRouter._get_recorder` (`src/hachi/core/llm/_routing/router.py`) now resolves the owning provider via `self._providers.get_by_name(provider_name)` and wires its `update_health` method (if present) as that sink.
      Real outcomes now flow `resilient_call` → `HealthRecorder` → `provider.update_health()` → next `_resolve()`'s `provider.health()` read.
   3. `ResilientClient._call_with_chain` gained an `include_primary: bool = True` keyword; the failover call site in `generate_stream` now passes `include_primary=False` so the rebuilt chain starts at the fallbacks only, never re-invoking the primary that just failed mid-stream.
      Also fixed the failover-log `idx > 0` gate to account for the no-primary case.
@@ -709,7 +709,7 @@ If nothing locks the bug yet, write "none yet" and note that a regression test s
 - Root cause: (1) `UniversalRestAdapter._validate_outbound_url` guarded the allowlist with `if self.allowed_hosts and not self._host_in_allowlist(...)`.
   An empty/unset `allowed_hosts` list made the whole `if` false, so the check was skipped entirely instead of denying. (2) `deliver_result` is the shared delivery function the resident scheduler/orchestrator was documented to call (see its own module docstring), but it was never wired to `hachi.core.security.validate_outbound_url`.
   Only the separate, CLI-only `_deliver_schedule_result` had that guard, so any deployment relying on the resident scheduler (not the CLI) had no SSRF protection on webhook delivery at all.
-- Fix: in `src/hachi/core/rest_adapter.py` (`_validate_outbound_url`), an empty/unset `allowed_hosts` now unconditionally denies with a "HACHI_REST_ALLOWLIST is not configured (fails closed …)" message before any host-specific or net_guard check runs; the allowlist membership check only executes once an allowlist actually exists.
+- Fix: in `src/hachi/integrations/rest_adapter.py` (`_validate_outbound_url`), an empty/unset `allowed_hosts` now unconditionally denies with a "HACHI_REST_ALLOWLIST is not configured (fails closed …)" message before any host-specific or net_guard check runs; the allowlist membership check only executes once an allowlist actually exists.
   `src/hachi/jobs/scheduler.py` (`deliver_result`, webhook branch) now calls `hachi.core.security.validate_outbound_url(url)` before POSTing and returns early (with a `logger.warning`) if it's not `.ok`, mirroring the CLI path's existing guard so both delivery routes share the same SSRF posture.
 - Avoid: an allowlist gate must fail closed on empty/unset config.
   Never write `if allowlist and host not in allowlist: deny` as the only check; that pattern silently no-ops (allows everything) when the allowlist is empty.
@@ -760,19 +760,19 @@ If nothing locks the bug yet, write "none yet" and note that a regression test s
   When an OpenAI-compatible provider's tool-call `arguments` JSON arrived malformed or was cut off mid-object (for example, a `max_tokens` stop landing inside a tool call), both `OpenAICompatibleClient._parse_tool_calls` (non-streaming) and `generate_stream`'s SSE tool-call-fragment reconstruction caught the `json.loads` failure and silently fell back to `input={}`.
   The `ToolCall` looked exactly like a normal, successfully-parsed call with no arguments, so `ToolRegistry.execute` ran the real tool with the wrong (empty) arguments instead of failing.
   Separately, some providers stream an empty (`""`) or constant `tool_use_id`; `_parse_tool_calls`'s old fallback (`raw_call.get("id", "tool_call")`) also returned `""` unchanged for that case (`.get(key, default)` only applies `default` when the key is missing, not when it's falsy), and the streaming accumulator's `tc_acc[idx]["id"]` stayed `""` whenever the provider never sent a non-empty id fragment.
-  Two tool calls in the same response sharing that `""`/constant id would then collide when `ExecutionLoop.run` pairs them up via `_futures: dict[str, ...]` keyed on `tool_call.id` (in `src/hachi/core/loop.py`).
+  Two tool calls in the same response sharing that `""`/constant id would then collide when `ExecutionLoop.run` pairs them up via `_futures: dict[str, ...]` keyed on `tool_call.id` (in `src/hachi/core/agent/_loop.py`).
   The second call's future/result silently overwrites the first's.
   There was also no way for a caller to distinguish a clean completion from a `max_tokens` cutoff mid-tool-call, since neither client surfaced the provider's stop/finish reason on `LLMResponse` at all.
 - Root cause: both JSON-parse call sites treated `except: args = {}` as a safe default instead of a visible failure, conflating "the model deliberately called this tool with no arguments" with "the argument payload never finished arriving."
   The id-fallback used `dict.get(key, default)`, which does not substitute the default for an empty-but-present string.
   Neither client read/forwarded the provider's `stop_reason`/`finish_reason`.
-- Fix: in `src/hachi/core/llm.py`, `ToolCall` gained a `parse_error: str | None` field and `LLMResponse` gained `stop_reason: str | None`.
+- Fix: in `src/hachi/core/llm/_client.py`, `ToolCall` gained a `parse_error: str | None` field and `LLMResponse` gained `stop_reason: str | None`.
   `OpenAICompatibleClient._parse_tool_calls` now logs a `logger.warning` with the tool name and raw argument string on a JSON decode failure and sets `parse_error` instead of silently keeping `input={}` as if it were valid; the id fallback is now `str(raw_call.get("id") or "") or _synthesize_tool_call_id()` so an empty/missing id is replaced with a fresh `uuid4`-based id (new module helper `_synthesize_tool_call_id()`) rather than passing through unchanged.
   `generate_stream`'s reconstruction loop applies the identical parse_error, logging, and id-synthesis treatment to the accumulated SSE fragments, and now also captures each chunk's `choices[0].finish_reason` into `final_stop_reason`, returned as `LLMResponse.stop_reason`.
   `OpenAICompatibleClient.generate` (non-streaming) and `AnthropicClient._parse_message` (reading the SDK message's `stop_reason`, guarded to only accept a real `str` so an unconfigured test double doesn't fail Pydantic validation) both now populate `stop_reason` too.
-  `src/hachi/core/loop.py`'s `ToolRegistry.execute` gained a guard clause: a `ToolCall` with `parse_error` set raises a `ValueError` before the tool function is ever invoked, which routes through the existing `except Exception` → `is_error=True` tool_result path in `_execute_single_tool`/`run()`.
+  `src/hachi/core/agent/_loop.py`'s `ToolRegistry.execute` gained a guard clause: a `ToolCall` with `parse_error` set raises a `ValueError` before the tool function is ever invoked, which routes through the existing `except Exception` → `is_error=True` tool_result path in `_execute_single_tool`/`run()`.
   No other change to the loop's control flow was needed.
-  (Note: the task's originally-cited `src/hachi/core/routing/registry.py` (`ModelRegistry`, the bundled/provider/config model-descriptor registry) has no tool-call parsing or pairing logic at all; the actual pairing-by-id code lives in `core/loop.py`, confirmed by reading both files before making any change.)
+  (Note: the task's originally-cited `src/hachi/core/llm/_routing/registry.py` (`ModelRegistry`, the bundled/provider/config model-descriptor registry) has no tool-call parsing or pairing logic at all; the actual pairing-by-id code lives in `core/agent/_loop.py`, confirmed by reading both files before making any change.)
 - Avoid: never let a parse or decode failure produce a value that is indistinguishable from a legitimate empty result (`args = {}` on exception looks identical to a real no-argument tool call).
   Carry the failure forward as an explicit, checkable field and fail that specific unit of work loudly instead of continuing as if it succeeded.
   When falling back to a placeholder id/value from an optional provider field, use `x or default` (or an explicit emptiness check), not `dict.get(key, default)`: `.get`'s default only fires on a missing key, not a present-but-falsy one.
@@ -798,7 +798,7 @@ If nothing locks the bug yet, write "none yet" and note that a regression test s
 ### BB-56: Cost-accounting edges: fictional pricing for unrecognized or local models, local-vs-UTC date skew, silently dropped negative deltas
 
 - Symptom: found in the production audit.
-  Three independent, compounding correctness gaps in `src/hachi/core/cost.py` (and its one call site in `src/hachi/gateway/orchestrator.py`):
+  Three independent, compounding correctness gaps in `src/hachi/core/llm/_cost.py` (and its one call site in `src/hachi/gateway/orchestrator.py`):
   1. Any model id with no entry in `MODEL_PRICING` and no matching registry descriptor (most notably an Ollama-served local model: `OpenAICompatProvider.models()` returns `[]` for `kind="ollama"`, so no descriptor is ever registered for it) priced at `_DEFAULT_PRICING = (1.0, 5.0)` USD/Mtok.
      A free local model could therefore accumulate a fabricated non-zero "cost" and trip a user's daily spend cap on usage that cost nothing.
   2. `record_voice_usage`/`record_background_usage` keyed the daily-spend ledger with `datetime.date.today().isoformat()` (host local time), while `AgentSession._daily_cap_exceeded`/the per-turn recording block in `orchestrator.py` independently did the same with their own `date.today()` call.
@@ -811,7 +811,7 @@ If nothing locks the bug yet, write "none yet" and note that a regression test s
 - Root cause: (1) `_DEFAULT_PRICING` was a leftover "better than crashing" guess from before any provider could report per-token cost as unknown, but the module already has a convention for "unknown pricing" (`ModelDescriptor.pricing: Pricing | None`, where `None` means "cost unknown," honored correctly by `ModelRegistry.pricing_for_model`); the fallback constant contradicted that convention by inventing a non-zero number instead of treating "no pricing found anywhere" as "$0 known cost." (2) the daily-spend ledger's write side (`cost.py`) and read side (`orchestrator.py`'s cap check) each independently called `datetime.date.today()`/`date.today()`.
   Nothing enforced that both sides resolve the same instant to the same date string, and neither used an explicit timezone. (3) the `max(0.0, ...)` / `if turn_delta > 0:` guards were written only to keep the ledger non-negative; nobody added a log line for the "this shouldn't happen" branch, so the previous behavior was indistinguishable from "everything is fine."
 - Fix:
-  - `src/hachi/core/cost.py`: `_DEFAULT_PRICING` changed from `(1.0, 5.0)` to `(0.0, 0.0)`.
+  - `src/hachi/core/llm/_cost.py`: `_DEFAULT_PRICING` changed from `(1.0, 5.0)` to `(0.0, 0.0)`.
     An unrecognized model id now prices at $0, consistent with the existing "pricing unknown → 0 known cost" convention elsewhere in this module.
   - Added `today_utc_str()` (`datetime.datetime.now(datetime.UTC).date().isoformat()`) and rewired `record_voice_usage`/`record_background_usage` to call it instead of local `datetime.date.today().isoformat()`.
     `src/hachi/gateway/orchestrator.py`'s `_daily_cap_exceeded` and the per-turn recording block now import and call the same `today_utc_str()` helper, so every reader and writer of the daily-spend ledger resolves the same UTC day boundary.
@@ -1499,7 +1499,7 @@ If nothing locks the bug yet, write "none yet" and note that a regression test s
 
 - Symptom: `evaluate_assertion` treated `bool` values as numeric (`True == 1`, `True > 0`), allowed `NaN`/`inf` (including string `"nan"`/`"inf"` and `Decimal("NaN")`) to pass `!=` or ordering checks, misreported overflowing float literals like `1.0e400` as missing parameters, and raised an uncaught `OverflowError` on huge integers (`10**400`).
 - Root cause: `bool` subclasses `int` in Python, non-finite checks only ran on `float` during ordering comparisons (skipping `==`/`!=`, `Decimal`, and numeric strings), `_resolve()` treated `1.0e400` and `1e400` differently, and `_apply()` did not catch `OverflowError` on `float(...)`.
-- Avoid: in `core/assertion_eval.py`, reject non-finite numbers (`float`, `Decimal`, and numeric strings) and mismatched `bool` operands before evaluating any operator, resolve scientific/dotted numeric literals uniformly in `_resolve()`, and catch `OverflowError` alongside `(TypeError, ValueError)`.
+- Avoid: in `core/skills/_assertion_eval.py`, reject non-finite numbers (`float`, `Decimal`, and numeric strings) and mismatched `bool` operands before evaluating any operator, resolve scientific/dotted numeric literals uniformly in `_resolve()`, and catch `OverflowError` alongside `(TypeError, ValueError)`.
 - Locked by: `tests/test_assertion_eval.py` (`test_boolean_comparison_with_numbers_is_unknown`, `test_nonfinite_values_and_literals_are_unknown`, `test_huge_integer_overflow_and_normal_float_literal`).
 
 ### BB-105: The setup TUI dropped keystrokes because raw mode was toggled per keypress
@@ -1777,7 +1777,7 @@ If nothing locks the bug yet, write "none yet" and note that a regression test s
 ### BB-133: Routing validation never reported a costly model override
 
 - Symptom: `validate_routing` never returned the BB-30 cost warning, even for a policy that sends every reasoning turn to a model 16 times the default's price.
-- Root cause: `src/hachi/core/routing/validate.py` called `policy.costly_capability_warnings()` without its required `registry` argument, and an `except Exception: pass` around the call swallowed the `TypeError` on every run.
+- Root cause: `src/hachi/core/llm/_routing/validate.py` called `policy.costly_capability_warnings()` without its required `registry` argument, and an `except Exception: pass` around the call swallowed the `TypeError` on every run.
 - Avoid: don't wrap a call in a catch-all to make it "advisory"; a wrong call then fails silently forever.
   Let the callee handle the errors it expects.
 - Locked by: `tests/test_routing_cost_guard.py::test_validate_routing_reports_the_cost_warning`.
@@ -2031,6 +2031,36 @@ If nothing locks the bug yet, write "none yet" and note that a regression test s
 - Root cause: both callers of `_register_search_tools_for` in `gateway/orchestrator.py` passed no config, and its fallback read `_current_config` from the settings module, which nothing defines, so it always got `None`.
 - Avoid: don't read optional config through `getattr` on a name that might not exist; load the effective config, and test a setting by changing it and checking the behavior.
 - Locked by: `tests/test_search_platform.py::test_search_tools_use_the_search_settings_from_the_settings_file`.
+
+### BB-166: The ratchet reported existing missing return annotations as new after a move to a private module
+
+- Symptom: moving `loop.py` to `agent/_loop.py` made `scripts/check_standard.py` report two new ANN202 findings in a file whose only change was its imports.
+- Root cause: ruff calls a missing return annotation ANN201 in a public module and ANN202 in a private one, so the move changed the code of two existing findings, and the ratchet counts each code apart.
+  BB-164 fixed the same kind of shift for TC001 and TC002 with a one-off group.
+- Avoid: when a rule's code depends on where the code sits (module visibility, whether an import resolves), list the codes together in `SAME_FINDING_GROUPS` so they count as one finding.
+- Locked by: `tests/test_check_standard.py::test_moving_a_module_to_a_private_name_does_not_make_its_findings_new`, with `test_a_new_function_without_a_return_annotation_is_still_a_new_finding` keeping real findings.
+
+### BB-167: The ratchet reported a method moved to another class as new complexity
+
+- Symptom: splitting `_InProcessGatewayRuntime` into mixins made `scripts/check_standard.py` report 16 new complexity findings, all in methods that moved verbatim.
+- Root cause: the ratchet matches a function that left its file by its qualified name, and moving a method into a mixin changes that name (`_InProcessGatewayRuntime.get_spend` becomes `_ProvidersMixin.get_spend`).
+- Avoid: a move check that keys on a qualified name also needs a fallback for the same function under a new owner; match by the bare name only when exactly one function of that name left, so a new function can't borrow another's finding.
+- Locked by: `tests/test_check_standard.py::test_method_moved_to_another_class_in_a_new_file_keeps_its_finding`, with `test_a_method_name_that_left_twice_does_not_hide_a_new_finding` keeping ambiguous moves strict.
+
+### BB-168: Importing the SDK loaded every tool and channel module
+
+- Symptom: `import hachi.sdk` loaded 113 Hachi modules, up from 60, including every tool, every channel, the job queue, and the `.og` engine.
+- Root cause: moving the tool table out of the gateway (#386) put `TOOL_SPECS` in `hachi/tools/registration.py`, the module that also defines `ToolSpec`, which `hachi.sdk` re-exports; the table imports every tool module.
+- Avoid: keep a table that imports every implementation apart from the types it uses, and measure what a public import loads when you move code into a module the SDK imports.
+- Locked by: `tests/unit/test_sdk_imports.py::test_importing_the_sdk_does_not_load_the_tool_modules`.
+
+### BB-169: The skill kennel listed only installed skills, and adding a pack installed nothing
+
+- Symptom: `GET /skills/kennel` showed the skills already installed instead of the bundled packs, and `POST /skills/add` answered `{"ok": true, "installed": true}` without installing anything.
+- Root cause: the kennel imported `list_bundled_packs` from `hachi.og_engine.bundled_packs`, which never existed, and an `except Exception: pass` hid the `ImportError`; the add handler only called `SkillEngine.reindex()`, which doesn't exist either, inside another `except Exception: pass`.
+  Both were broken from the first commit; strict mypy found the missing `reindex` when the runtime moved into `cli/gateway_runtime`.
+- Avoid: don't report success for work that didn't run, and don't hide an `ImportError` or `AttributeError` behind a bare `except`; a handler that returns `installed: true` needs a test that checks the files exist.
+- Locked by: `tests/test_skill_kennel.py`.
 
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.

@@ -7,7 +7,7 @@ correlation ids and well-known payload fields onto the *currently active* span
 as attributes and span-events.  It never opens or closes spans itself.
 
 Rationale: the waterfall is owned by ``with span(...)`` wrappers at the work
-seams (``orchestrator._chat_impl``, ``loop.py`` tool/llm spans, and
+seams (``orchestrator._chat_impl``, ``agent/_loop.py`` tool/llm spans, and
 middleware).  The sink emits no marker spans of its own: they would be
 zero-duration spans that double-count with the real ``agent.turn`` root.
 
@@ -96,7 +96,7 @@ class ObservabilitySink:
             )
 
     def _handle_safe(self, event: RuntimeEvent) -> None:
-        from hachi.core import tracing
+        from hachi.core.obs import tracing
 
         if not tracing.is_active():
             return

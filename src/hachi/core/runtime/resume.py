@@ -110,23 +110,23 @@ def _do_resume(session_id: str, context: dict[str, Any], cursor: int) -> str:
 
     Hot path: the session is live in the active runtime → chat() directly.
     Cold path: the session is GONE (gateway restarted) → rehydrate from the
-    SQLite transcript via :meth:`~hachi.cli.main._InProcessGatewayRuntime.rehydrate_session`,
-    then inject the wait result and run a new turn.  The rehydration reuses
+    SQLite transcript via the runtime's ``rehydrate_session`` (see
+    :class:`~hachi.cli.gateway_runtime._InProcessGatewayRuntime`), then inject the
+    wait result and run a new turn.  The rehydration reuses
     the same ``boot_agent(resume_session_id=…)`` machinery as a normal session
     resume so the transcript replay is REAL, not faked.
 
     No-runtime path: no active runtime is attached (standalone CLI) →
     ``HonestResumeError`` so callers get a clear, explicit failure.
     """
-    # Resolve the active in-process runtime (set by _start_gateway_server / gateway command).
-    # Read via the module object so monkeypatching and late writes are visible at call time.
+    # Resolve the runtime the running gateway serves (set when the gateway starts).
     try:
-        import hachi.cli.main as _main_mod
+        from hachi.cli.gateway_runtime import active_runtime
 
-        runtime = getattr(_main_mod, "_ACTIVE_RUNTIME", None)
+        runtime = active_runtime()
     except ImportError as exc:
         raise HonestResumeError(
-            "resume_run: hachi.cli.main not available in current context. "
+            "resume_run: hachi.cli.gateway_runtime not available in current context. "
             "Start the gateway server to enable suspend/resume."
         ) from exc
     if runtime is None:

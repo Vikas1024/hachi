@@ -274,10 +274,10 @@ source_modules = [
 ]
 forbidden_modules = ["hachi.cli", "hachi.tui"]
 ignore_imports = [
-    # SEAM: cold-start resume needs the CLI's Typer app to rebuild a session's
-    # command context. Lazy import inside resume(); should move behind a control-plane
-    # protocol so core no longer names the CLI. Recorded as a known seam in memory.
-    "hachi.core.runtime.resume -> hachi.cli.main",
+    # SEAM: cold-start resume reads the runtime the running gateway serves, which
+    # the CLI's gateway runtime owns. Lazy import inside resume(); should move behind
+    # a control-plane protocol so core no longer names the CLI.
+    "hachi.core.runtime.resume -> hachi.cli.gateway_runtime",
 ]
 
 [[tool.importlinter.contracts]]
@@ -300,7 +300,7 @@ ignore_imports = [
     # that have no engine-level home yet. All lazy except onboarding. Burn down by
     # introducing a GatewayControlPlane protocol owned by core.
     "hachi.core.config._onboarding -> hachi.gateway.workspace",
-    "hachi.core.cost -> hachi.gateway.shared_services",
+    "hachi.core.llm._cost -> hachi.gateway.shared_services",
     "hachi.core.runtime.resume -> hachi.gateway.shared_services",
     "hachi.tools.config_tools -> hachi.gateway.workspace",
 ]
@@ -340,6 +340,42 @@ name = "code outside hachi.core.security imports only its public names"
 type = "protected"
 protected_modules = ["hachi.core.security.*"]
 allowed_importers = ["hachi.core.security"]
+
+[[tool.importlinter.contracts]]
+name = "code outside hachi.core.skills imports only its public names"
+type = "protected"
+protected_modules = ["hachi.core.skills.*"]
+allowed_importers = ["hachi.core.skills"]
+
+[[tool.importlinter.contracts]]
+name = "code outside hachi.core.llm imports only its public names"
+type = "protected"
+protected_modules = ["hachi.core.llm.*"]
+allowed_importers = ["hachi.core.llm"]
+
+[[tool.importlinter.contracts]]
+name = "code outside hachi.core.agent imports only its public names"
+type = "protected"
+protected_modules = ["hachi.core.agent.*"]
+allowed_importers = ["hachi.core.agent"]
+
+[[tool.importlinter.contracts]]
+name = "code outside hachi.core.mcp imports only its public names"
+type = "protected"
+protected_modules = ["hachi.core.mcp.*"]
+allowed_importers = ["hachi.core.mcp"]
+
+[[tool.importlinter.contracts]]
+name = "code outside hachi.core.devices imports only its public names"
+type = "protected"
+protected_modules = ["hachi.core.devices.*"]
+allowed_importers = ["hachi.core.devices"]
+
+[[tool.importlinter.contracts]]
+name = "code outside hachi.cli.gateway_runtime imports only its public names"
+type = "protected"
+protected_modules = ["hachi.cli.gateway_runtime.*"]
+allowed_importers = ["hachi.cli.gateway_runtime"]
 
 # ---------------------------------------------------------------------------
 # deptry: the dependency check. Catches a dependency that is

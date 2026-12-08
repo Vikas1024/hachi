@@ -19,15 +19,11 @@ Context-manager support::
 from __future__ import annotations
 
 import threading
-from types import TracebackType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
-from hachi.core.config import read_env
-from hachi.core.display import EMPTY_VALUE
-
-from .models import (
+from hachi.client.models import (
     ActivityEvent,
     AgentRow,
     Approval,
@@ -52,6 +48,10 @@ from .models import (
     ToolCallRow,
     source_to_diff_lines,
 )
+from hachi.core.config import read_env
+
+if TYPE_CHECKING:
+    from types import TracebackType
 
 
 class GatewayError(Exception):
@@ -128,7 +128,8 @@ class GatewayClient:
                 )
         return self._client
 
-    def _get(self, path: str, **params: Any) -> Any:
+    # Any: _get, _post, and _put return raw JSON, which each public method turns into a model.
+    def _get(self, path: str, **params: str | int | None) -> Any:  # noqa: ANN401
         """GET request returning parsed JSON body."""
         client = self._get_client()
         # Strip None params to match the TS buildUrl behavior
@@ -142,7 +143,7 @@ class GatewayClient:
             raise GatewayError(f"GET {path} transport error: {exc}") from exc
         return resp.json() if resp.content else None
 
-    def _post(self, path: str, body: dict[str, Any] | None = None) -> Any:
+    def _post(self, path: str, body: dict[str, Any] | None = None) -> Any:  # noqa: ANN401
         """POST request returning parsed JSON body."""
         client = self._get_client()
         try:
@@ -154,7 +155,7 @@ class GatewayClient:
             raise GatewayError(f"POST {path} transport error: {exc}") from exc
         return resp.json() if resp.content else None
 
-    def _put(self, path: str, body: dict[str, Any]) -> Any:
+    def _put(self, path: str, body: dict[str, Any]) -> Any:  # noqa: ANN401
         """PUT request returning parsed JSON body."""
         client = self._get_client()
         try:
@@ -276,7 +277,7 @@ class GatewayClient:
         caps = raw if isinstance(raw, list) else (raw or {}).get("capabilities") or []
         return [Capability.from_api(c) for c in caps]
 
-    def set_capability_enabled(self, cap_id: str, enabled: bool) -> dict[str, Any]:
+    def set_capability_enabled(self, cap_id: str, *, enabled: bool) -> dict[str, Any]:
         """PUT /capabilities/{cap_id}/enabled → raw dict."""
         return self._put(f"/capabilities/{cap_id}/enabled", {"enabled": enabled}) or {}
 
@@ -289,11 +290,11 @@ class GatewayClient:
         raw = self._get("/runtime/mcp/inventory") or {}
         raw_servers = raw.get("servers") or []
         servers = [McpServer.from_api(s) for s in raw_servers]
-        tools: list[McpTool] = []
-        for s_raw in raw_servers:
-            server_name = s_raw.get("name") or "unknown"
-            for tool_name in s_raw.get("tools") or []:
-                tools.append(McpTool.from_api(str(tool_name), server_name))
+        tools = [
+            McpTool.from_api(str(tool_name), s_raw.get("name") or "unknown")
+            for s_raw in raw_servers
+            for tool_name in s_raw.get("tools") or []
+        ]
         return servers, tools
 
     # ------------------------------------------------------------------
@@ -342,7 +343,7 @@ class GatewayClient:
         schedules = raw.get("schedules") or (raw if isinstance(raw, list) else [])
         return [Routine.from_api(s) for s in schedules]
 
-    def set_schedule_enabled(self, schedule_id: str, enabled: bool) -> dict[str, Any]:
+    def set_schedule_enabled(self, schedule_id: str, *, enabled: bool) -> dict[str, Any]:
         """PUT /schedules/{schedule_id}/enabled → raw dict."""
         return self._put(f"/schedules/{schedule_id}/enabled", {"enabled": enabled}) or {}
 
@@ -434,8 +435,7 @@ class GatewayClient:
         raw = self._get("/runtime/events", session_id=session_id, limit=limit)
         items: list[dict[str, Any]] = raw if isinstance(raw, list) else []
         events = [ActivityEvent.from_api(e) for e in items]
-        tool_calls = _derive_tool_calls(items)
-        return events, tool_calls
+        return events, ToolCallRow.from_events(items)
 
     # ------------------------------------------------------------------
     # Sessions
@@ -523,70 +523,3 @@ class GatewayClient:
         exc_tb: TracebackType | None,
     ) -> None:
         self.close()
-
-
-# ---------------------------------------------------------------------------
-# Internal: tool-call derivation (mirrors TS adaptToolCalls)
-# ---------------------------------------------------------------------------
-
-
-def _derive_tool_calls(events: list[dict[str, Any]]) -> list[ToolCallRow]:
-    """Pair tool.call.started / tool.call.completed events → ToolCallRow list."""
-    import datetime as _dt
-
-    started: list[dict[str, Any]] = []
-    completed: dict[str, dict[str, Any]] = {}  # keyed by tool name (latest wins)
-
-    for ev in events:
-        name = ev.get("name") or ""
-        payload = ev.get("payload") or {}
-        if name == "tool.call.started":
-            started.append(
-                {
-                    "tool": payload.get("name") or "unknown",
-                    "inp": payload.get("input") or str(payload),
-                    "ts": ev.get("timestamp") or "",
-                }
-            )
-        elif name == "tool.call.completed":
-            tool_name = payload.get("name") or ""
-            completed[tool_name] = ev
-
-    rows: list[ToolCallRow] = []
-    for s in started:
-        comp = completed.get(s["tool"])
-        comp_payload = (comp or {}).get("payload") or {}
-        out = comp_payload.get("result_preview") or comp_payload.get("detail") or EMPTY_VALUE
-        dur = EMPTY_VALUE
-        if comp and s["ts"]:
-            try:
-                t_start = _dt.datetime.fromisoformat(s["ts"].replace("Z", "+00:00"))
-                t_end = _dt.datetime.fromisoformat(
-                    (comp.get("timestamp") or "").replace("Z", "+00:00")
-                )
-                diff_ms = int((t_end - t_start).total_seconds() * 1000)
-                dur = f"{diff_ms}ms" if diff_ms < 1000 else f"{diff_ms / 1000:.1f}s"
-            except Exception:
-                pass
-        rows.append(
-            ToolCallRow(
-                tool=s["tool"],
-                inp=str(s["inp"]),
-                out=str(out),
-                dur=dur,
-                ts=_format_ts_local(s["ts"]),
-            )
-        )
-    return rows
-
-
-def _format_ts_local(iso_ts: str) -> str:
-    import datetime as _dt
-
-    if not iso_ts:
-        return EMPTY_VALUE
-    try:
-        d = _dt.datetime.fromisoformat(iso_ts.replace("Z", "+00:00"))
-        return d.strftime("%H:%M:%S")
-    except Exception:
-        return iso_ts

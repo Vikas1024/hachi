@@ -65,7 +65,7 @@ from hachi.client.models import (
     ToolCallRow,
     TrustBarSnapshot,
 )
-from hachi.client.sse import RuntimeEvent, stream_events
+from hachi.client.sse import RuntimeEvent, StreamQuery, stream_events
 
 log = logging.getLogger(__name__)
 
@@ -97,10 +97,10 @@ class CockpitData:
         """Return the list of installed skills."""
         if self._client is not None:
             try:
-                return self._client.list_skills()  # type: ignore[no-any-return]
+                return self._client.list_skills()
             except Exception as exc:
                 log.debug("skills() fallback: %s", exc)
-        return placeholder_skills()  # type: ignore[no-any-return]
+        return placeholder_skills()
 
     # ------------------------------------------------------------------
     # Memory view
@@ -119,10 +119,10 @@ class CockpitData:
         """Semantic recall query against the memory vault."""
         if self._client is not None:
             try:
-                return self._client.recall(q, top_k=top_k)  # type: ignore[no-any-return]
+                return self._client.recall(q, top_k=top_k)
             except Exception as exc:
                 log.debug("recall() fallback: %s", exc)
-        return placeholder_recall()  # type: ignore[no-any-return]
+        return placeholder_recall()
 
     # ------------------------------------------------------------------
     # OG / Skills inspector
@@ -132,10 +132,10 @@ class CockpitData:
         """Return all ObjectGraph nodes."""
         if self._client is not None:
             try:
-                return self._client.og_graph()  # type: ignore[no-any-return]
+                return self._client.og_graph()
             except Exception as exc:
                 log.debug("og() fallback: %s", exc)
-        return placeholder_og_nodes()  # type: ignore[no-any-return]
+        return placeholder_og_nodes()
 
     # ------------------------------------------------------------------
     # Authoring (governance / .og editor)
@@ -145,16 +145,16 @@ class CockpitData:
         """Return the list of editable .og / config targets."""
         if self._client is not None:
             try:
-                return self._client.list_authoring_targets()  # type: ignore[no-any-return]
+                return self._client.list_authoring_targets()
             except Exception as exc:
                 log.debug("authoring_targets() fallback: %s", exc)
-        return placeholder_auth_targets()  # type: ignore[no-any-return]
+        return placeholder_auth_targets()
 
     def authoring_source(self, name: str) -> tuple[str, list[DiffLine]]:
         """Return (raw_source, diff_lines) for an authoring target."""
         if self._client is not None:
             try:
-                return self._client.get_authoring_target(name)  # type: ignore[no-any-return]
+                return self._client.get_authoring_target(name)
             except Exception as exc:
                 log.debug("authoring_source(%r) fallback: %s", name, exc)
         return ("# offline: no source available\n", [])
@@ -180,10 +180,10 @@ class CockpitData:
         """Return the list of pending approval requests."""
         if self._client is not None:
             try:
-                return self._client.list_approvals()  # type: ignore[no-any-return]
+                return self._client.list_approvals()
             except Exception as exc:
                 log.debug("approvals() fallback: %s", exc)
-        return placeholder_approvals()  # type: ignore[no-any-return]
+        return placeholder_approvals()
 
     def decide_approval(
         self, request_id: str, action: str, rationale: str = ""
@@ -200,9 +200,7 @@ class CockpitData:
                 )
                 return result
             except Exception as exc:
-                log.debug(
-                    "decide_approval(%r, %r) error: %s", request_id, action, exc
-                )
+                log.debug("decide_approval(%r, %r) error: %s", request_id, action, exc)
         return {}
 
     # ------------------------------------------------------------------
@@ -213,10 +211,10 @@ class CockpitData:
         """Return the permission audit log."""
         if self._client is not None:
             try:
-                return self._client.permissions_audit(limit=limit)  # type: ignore[no-any-return]
+                return self._client.permissions_audit(limit=limit)
             except Exception as exc:
                 log.debug("audit() fallback: %s", exc)
-        return placeholder_audit_log()  # type: ignore[no-any-return]
+        return placeholder_audit_log()
 
     # ------------------------------------------------------------------
     # Tasks
@@ -226,19 +224,19 @@ class CockpitData:
         """Return currently active jobs."""
         if self._client is not None:
             try:
-                return self._client.active_jobs()  # type: ignore[no-any-return]
+                return self._client.active_jobs()
             except Exception as exc:
                 log.debug("active_tasks() fallback: %s", exc)
-        return placeholder_active_jobs()  # type: ignore[no-any-return]
+        return placeholder_active_jobs()
 
     def failed_tasks(self, limit: int = 20) -> list[TaskRow]:
         """Return recently failed jobs."""
         if self._client is not None:
             try:
-                return self._client.failed_jobs(limit=limit)  # type: ignore[no-any-return]
+                return self._client.failed_jobs(limit=limit)
             except Exception as exc:
                 log.debug("failed_tasks() fallback: %s", exc)
-        return placeholder_failed_jobs()  # type: ignore[no-any-return]
+        return placeholder_failed_jobs()
 
     # ------------------------------------------------------------------
     # Schedules / Routines
@@ -248,10 +246,10 @@ class CockpitData:
         """Return scheduled routines."""
         if self._client is not None:
             try:
-                return self._client.list_schedules()  # type: ignore[no-any-return]
+                return self._client.list_schedules()
             except Exception as exc:
                 log.debug("routines() fallback: %s", exc)
-        return placeholder_routines()  # type: ignore[no-any-return]
+        return placeholder_routines()
 
     # ------------------------------------------------------------------
     # Sub-agents
@@ -261,42 +259,34 @@ class CockpitData:
         """Return sub-agent reports."""
         if self._client is not None:
             try:
-                return self._client.subagent_reports(top_k=top_k)  # type: ignore[no-any-return]
+                return self._client.subagent_reports(top_k=top_k)
             except Exception as exc:
                 log.debug("agents() fallback: %s", exc)
-        return placeholder_agents()  # type: ignore[no-any-return]
+        return placeholder_agents()
 
     # ------------------------------------------------------------------
     # Runtime activity
     # ------------------------------------------------------------------
 
-    def activity(
-        self, session_id: str | None = None, limit: int = 100
-    ) -> list[ActivityEvent]:
+    def activity(self, session_id: str | None = None, limit: int = 100) -> list[ActivityEvent]:
         """Return recent activity events."""
         if self._client is not None:
             try:
-                events, _ = self._client.runtime_events(
-                    session_id=session_id, limit=limit
-                )
-                return events  # type: ignore[no-any-return]
+                events, _ = self._client.runtime_events(session_id=session_id, limit=limit)
+                return events
             except Exception as exc:
                 log.debug("activity() fallback: %s", exc)
-        return placeholder_activity()  # type: ignore[no-any-return]
+        return placeholder_activity()
 
-    def tool_calls(
-        self, session_id: str | None = None, limit: int = 100
-    ) -> list[ToolCallRow]:
+    def tool_calls(self, session_id: str | None = None, limit: int = 100) -> list[ToolCallRow]:
         """Return recent tool call rows."""
         if self._client is not None:
             try:
-                _, calls = self._client.runtime_events(
-                    session_id=session_id, limit=limit
-                )
-                return calls  # type: ignore[no-any-return]
+                _, calls = self._client.runtime_events(session_id=session_id, limit=limit)
+                return calls
             except Exception as exc:
                 log.debug("tool_calls() fallback: %s", exc)
-        return placeholder_tool_calls()  # type: ignore[no-any-return]
+        return placeholder_tool_calls()
 
     # ------------------------------------------------------------------
     # Capabilities / Connections
@@ -306,30 +296,28 @@ class CockpitData:
         """Return the list of integration capabilities."""
         if self._client is not None:
             try:
-                return self._client.list_capabilities()  # type: ignore[no-any-return]
+                return self._client.list_capabilities()
             except Exception as exc:
                 log.debug("capabilities() fallback: %s", exc)
-        return placeholder_capabilities()  # type: ignore[no-any-return]
+        return placeholder_capabilities()
 
     def set_capability(self, cap_id: str, enabled: bool) -> dict[str, object]:
         """Toggle a capability on or off. Returns raw API dict or {} on error."""
         if self._client is not None:
             try:
                 result: dict[str, object] = self._client.set_capability_enabled(
-                    cap_id, enabled
+                    cap_id, enabled=enabled
                 )
                 return result
             except Exception as exc:
-                log.debug(
-                    "set_capability(%r, %r) error: %s", cap_id, enabled, exc
-                )
+                log.debug("set_capability(%r, %r) error: %s", cap_id, enabled, exc)
         return {}
 
     def mcp(self) -> tuple[list[McpServer], list[McpTool]]:
         """Return the MCP server + tool inventory."""
         if self._client is not None:
             try:
-                return self._client.mcp_inventory()  # type: ignore[no-any-return]
+                return self._client.mcp_inventory()
             except Exception as exc:
                 log.debug("mcp() fallback: %s", exc)
         return placeholder_mcp_servers(), placeholder_mcp_tools()
@@ -342,10 +330,10 @@ class CockpitData:
         """Return recent sessions."""
         if self._client is not None:
             try:
-                return self._client.list_sessions(limit=limit)  # type: ignore[no-any-return]
+                return self._client.list_sessions(limit=limit)
             except Exception as exc:
                 log.debug("sessions() fallback: %s", exc)
-        return placeholder_sessions()  # type: ignore[no-any-return]
+        return placeholder_sessions()
 
     # ------------------------------------------------------------------
     # Config / Models / Setup
@@ -364,10 +352,10 @@ class CockpitData:
         """Return the list of available models."""
         if self._client is not None:
             try:
-                return self._client.list_models()  # type: ignore[no-any-return]
+                return self._client.list_models()
             except Exception as exc:
                 log.debug("models() fallback: %s", exc)
-        return placeholder_models()  # type: ignore[no-any-return]
+        return placeholder_models()
 
     def setup(self) -> SetupState:
         """Return the setup wizard state."""
@@ -539,8 +527,8 @@ class CockpitData:
         if self._client is None:
             empty: list[RuntimeEvent] = []
             return iter(empty)
-        return stream_events(  # type: ignore[no-any-return]
-            self._client, session_id, after=after, stop_event=stop_event
+        return stream_events(
+            self._client, session_id, StreamQuery(after=after), stop_event=stop_event
         )
 
     # ------------------------------------------------------------------
@@ -594,9 +582,9 @@ class CockpitData:
             tb = self.trust_bar()
 
             return DashboardSnapshot(
-                active_jobs=jobs,
-                pending_approvals=approvals_list,
-                recent_sessions=sess,
+                active_jobs=tuple(jobs),
+                pending_approvals=tuple(approvals_list),
+                recent_sessions=tuple(sess),
                 trust_bar=tb,
             )
         except Exception as exc:

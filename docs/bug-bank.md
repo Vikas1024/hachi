@@ -1711,7 +1711,7 @@ If nothing locks the bug yet, write "none yet" and note that a regression test s
 
 - Symptom: the TUI's schedule rows showed `â€”` instead of a dash for a missing next run, and the voice settings panel showed `Savingâ€¦` and similar text. <!-- prose: ignore[mojibake] -->
   Separately, empty table cells showed one marker in the TUI and web UI and a hyphen in the CLI.
-- Root cause: `src/hachi/client/models.py` and `frontend/src/components/settings/VoiceSettings.tsx` had been saved after their UTF-8 text was read as Windows-1252, which turns one character into three.
+- Root cause: the cockpit models, now in `src/hachi/client/models/`, and `frontend/src/components/settings/VoiceSettings.tsx` had been saved after their UTF-8 text was read as Windows-1252, which turns one character into three.
   Every surface also wrote its empty marker as its own literal.
 - Avoid: write the empty-value marker through `EMPTY_VALUE` (`hachi.core.display` in Python, `frontend/src/lib/ui/format.ts` in the frontend), never as a literal; and keep source files in UTF-8.
   `scripts/check_prose.py` flags garbled text with the `mojibake` rule.
@@ -2139,6 +2139,68 @@ If nothing locks the bug yet, write "none yet" and note that a regression test s
 - Fix: both branches call `_save_key`, which goes through `persist_provider_api_key_with_fallback`: the OS keyring, verified by read-back, with the `0600` `.env` file as the fallback, and the key exported for this process either way.
 - Avoid: save a provider key only through `persist_provider_api_key_with_fallback`; don't write `.env` or `os.environ` by hand, and change the process environment only through `set_env` and its siblings in `hachi.core.config`.
 - Locked by: `tests/test_zero_config_onboarding.py::test_a_typed_key_goes_to_the_secret_store_not_a_plaintext_file` and `tests/test_zero_config_onboarding.py::test_a_gemini_key_is_saved_with_owner_only_access`.
+
+### BB-178: Approval cards showed a garbled arrow, and the prose check missed it
+
+- Symptom: the TUI showed approval actions such as `write_file` followed by three garbled characters instead of an arrow before the target, in the approval card, the approvals table, the dashboard, and the chat notice.
+- Root cause: BB-124 restored the garbled dashes in the cockpit models (`src/hachi/client/models/`) but left the garbled arrows, in `Approval.from_api` and three docstrings.
+  The `mojibake` rule in `scripts/check_prose.py` matched only the garbled form of characters whose second UTF-8 byte is 0x80, such as dashes, quotes, and the ellipsis.
+  An arrow, a box-drawing line, a check mark, or a capital `É` garbles into other characters, so the check passed.
+  Separately, `check_prose.py --stdin` read its input in the console encoding, so on Windows it garbled UTF-8 text itself and flagged a correct accented letter.
+- Fix: the rule now matches any UTF-8 lead byte followed by its continuation bytes, each read as Windows-1252, and the arrows are restored.
+  `--stdin` reads its input as UTF-8, as `--commit-msg` reads its file.
+- Avoid: a check for an encoding error should model the encoding, not list the examples seen so far, and a script that reads text should name its encoding instead of using the platform default.
+- Locked by: `tests/test_check_prose.py::test_garbled_character_from_any_unicode_block_is_flagged`, `tests/test_check_prose.py::test_stdin_is_read_as_utf8_whatever_the_console_encoding`, and `tests/test_client_models.py::TestApprovalFromApi::test_full`.
+
+### BB-179: Session dates showed a raw timestamp on Windows
+
+- Symptom: on Windows, the TUI listed each session's start as a raw timestamp, such as `2026-12-01T10:00:00Z`, where Linux and macOS showed `1 Dec 2026`.
+- Root cause: `SessionInfo.from_api` in `src/hachi/client/models/_sessions.py` formatted the date with `strftime("%-d %b %Y")`.
+  The `%-d` directive comes from glibc, and the Windows C library rejects it with `ValueError`.
+  A bare `except Exception` turned that error into the raw-timestamp fallback, so nothing failed and the test suite, which ran only on Linux in CI, never saw it.
+- Fix: the day comes from `dt.day`, and only the portable `%b %Y` goes through `strftime`.
+- Avoid: don't use a platform-specific `strftime` directive (`%-d`, `%#d`); build the unpadded part from the `datetime` fields.
+  Catch only the errors you expect, so a broken format fails loudly instead of taking the fallback.
+- Locked by: `tests/test_client_models.py::TestSessionInfoFromApi::test_start_date_reads_as_day_month_year_on_every_platform`.
+
+### BB-180: Streamed text could show two replacement characters in place of one
+
+- Symptom: text the TUI received over the gateway's event stream sometimes showed `��` where an accented letter, an arrow, or an emoji belonged.
+- Root cause: `_parse_sse_frames` in `src/hachi/client/sse.py` decoded each network chunk on its own with `errors="replace"`.
+  When a chunk boundary fell inside a multi-byte UTF-8 character, each half decoded as a replacement character.
+  The web UI's parser, which this one mirrors, decodes with `TextDecoder` in streaming mode and never had the problem.
+- Fix: `_LineReader` decodes the whole stream with one incremental UTF-8 decoder, so a character split across chunks arrives whole.
+- Avoid: decode a byte stream with an incremental decoder (`codecs.getincrementaldecoder`), never chunk by chunk.
+- Locked by: `tests/test_client_sse.py::TestSseFrameParsing::test_a_character_split_across_chunks_arrives_whole`.
+
+### BB-181: A frame whose data wasn't an object ended the TUI's event stream
+
+- Symptom: an event frame whose `data` was valid JSON but not the gateway's envelope object, such as `42`, `[1, 2]`, `null`, or an object with a list for its payload, raised out of `stream_events` and ended the stream.
+- Root cause: `_parse_sse_frames` caught only `ValueError` around reading the envelope, but `.get` on a non-object raises `AttributeError`, `int` or `dict` on the wrong JSON type raises `TypeError`, and `int` on an infinite sequence number raises `OverflowError`.
+- Fix: reading the envelope catches all four, as `_NOT_AN_ENVELOPE`, and keeps the fields it read, so such a frame still yields an event under its `event:` name.
+- Avoid: when you read fields from parsed JSON, expect any JSON type at every level, not only the shape the server sends today.
+- Locked by: `tests/test_client_sse.py::TestSseFrameParsing::test_data_that_is_not_an_envelope_object_keeps_the_stream_going`.
+
+### BB-182: The live dashboard snapshot held lists in its tuple fields
+
+- Symptom: the TUI's dashboard snapshot from a live gateway could be changed after it was built, and `hash()` on it raised `TypeError`, while the offline placeholder snapshot behaved as a frozen value.
+- Root cause: `CockpitData.dashboard` in `src/hachi/tui/cockpit/data.py` passed the lists `GatewayClient` returns straight to `DashboardSnapshot`, whose fields are tuples.
+  A frozen dataclass doesn't convert or check its fields at runtime, and `data.py` wasn't under strict mypy, which reports the mismatch.
+- Fix: `dashboard()` passes `tuple(...)` of each list, and `data.py` joined the strict mypy gate.
+- Avoid: give a frozen dataclass the types its fields declare, and put the file that builds it under strict mypy so a mismatch is a type error.
+- Locked by: `tests/unit/tui/cockpit/test_cockpit_data_dashboard.py::test_a_live_dashboard_holds_tuples_like_the_placeholder`.
+
+### BB-183: Repeated calls to one tool all showed the last call's output
+
+- Symptom: when a tool ran more than once in the event window, the TUI and the web UI showed the last call's output on every row for that tool, and measured each earlier call's duration to the last completion.
+  The TUI also showed a negative duration when a completion was stamped before its start, which the web UI hid.
+- Root cause: `ToolCallRow.from_events` in `src/hachi/client/models/_runtime.py` and `adaptToolCalls` in `frontend/src/lib/data/domains/operator.ts` kept only the latest `tool.call.completed` event for each tool name and gave it to every start.
+  The engine's read model in `src/hachi/core/events/_read_models.py` pairs them in order.
+- Fix: both clients queue unfinished calls by tool name, and each completion finishes the earliest one; a completion with no unfinished call adds no row.
+  The TUI hides a negative duration, as the web UI does.
+- Avoid: pair start and end events in order, as the engine does, not by a key that later events overwrite.
+  When two clients adapt the same events, test both against the same cases.
+- Locked by: `tests/unit/client/test_gateway_runtime_calls.py::TestRuntimeEventToolCalls::test_each_call_to_a_tool_pairs_with_its_own_completion` and `frontend/src/lib/data/domains/operator.test.ts`.
 
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.

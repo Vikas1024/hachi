@@ -2202,6 +2202,33 @@ If nothing locks the bug yet, write "none yet" and note that a regression test s
   When two clients adapt the same events, test both against the same cases.
 - Locked by: `tests/unit/client/test_gateway_runtime_calls.py::TestRuntimeEventToolCalls::test_each_call_to_a_tool_pairs_with_its_own_completion` and `frontend/src/lib/data/domains/operator.test.ts`.
 
+### BB-184: Some failed gateway requests escaped GatewayClient as other errors
+
+- Symptom: a gateway response whose body wasn't JSON, such as a proxy's sign-in page, raised `JSONDecodeError` from `GatewayClient`, and a body that couldn't be decompressed raised `httpx.DecodingError`, although the client promises `GatewayError` for every failed request.
+  `CockpitData` caught every exception, so the TUI hid this, but a caller that catches `GatewayError` would crash.
+- Root cause: each request method in `src/hachi/client/gateway.py` caught only `httpx.TransportError`, which leaves out `DecodingError` and `TooManyRedirects`, and parsed the JSON body outside its `try`.
+  `stream_events` in `src/hachi/client/sse.py` had the same gap.
+- Fix: every request goes through `GatewayClient._request`, which turns any `httpx.RequestError` and a body that isn't JSON into `GatewayError`; the stream catches `httpx.RequestError` too.
+- Avoid: when a client promises one error type, catch the library's base request error (`httpx.RequestError`), not one subclass, and parse the body inside the same guard.
+- Locked by: `tests/unit/client/test_gateway_request_failures.py`.
+
+### BB-185: The memory view had no way to select a vault layer
+
+- Symptom: in the TUI's memory view, `x` and `a` always answered "select a vault layer (core/user/agent) first", and the vault facts panel never showed, because nothing selected a layer.
+- Root cause: `MemoryView` in `src/hachi/tui/cockpit/views/memory.py` drew a rail of six layers and acted on `_layer`, but no key or click ever changed `_layer` from 0.
+- Fix: keys 1 to 6 select the rail layer with that number, through `_MEMORY_LAYER_KEYS` in `src/hachi/tui/cockpit/screen.py`, and a click on a rail item selects it; each rail item shows its number, and the memory footer lists `1-6 layer`.
+- Avoid: when a view's actions depend on a selection, ship the way to make that selection with them, and test the actions through the real keymap instead of setting the selection in the test.
+- Locked by: `tests/unit/tui/cockpit/test_memory_view_actions.py::test_a_number_key_selects_that_layer_so_its_facts_can_be_deleted` and `::test_clicking_a_rail_layer_selects_it`.
+
+### BB-186: Deciding an approval that arrived under an overlay crashed the TUI
+
+- Symptom: when a `permission.requested` event reached the chat view while the help overlay or the command palette was open, pressing `y`, `n`, `A`, or `Esc` in the approval modal crashed the TUI with `AttributeError: 'HelpModal' object has no attribute 'cockpit_data'`, and the approval was never decided.
+- Root cause: `ChatView._handle_permission_event` in `src/hachi/tui/cockpit/views/chat.py` gave `ApprovalModal` the app's top screen, cast to `CockpitScreen`, as the screen to decide through.
+  Its `try` / `except Exception` was meant to catch a wrong screen type, but building the modal never touches the screen, so the error only surfaced at the keypress.
+- Fix: the modal gets the chat view's own screen (`self.screen`), which is the cockpit, and an `isinstance` check shows the inline card when the view isn't on one.
+- Avoid: don't use `cast` plus `except Exception` as a type check; check the type, and pass the object a widget belongs to rather than whatever screen is on top.
+- Locked by: `tests/unit/tui/cockpit/test_chat_approval_modal.py::test_an_approval_that_arrives_under_another_overlay_can_still_be_decided`.
+
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.

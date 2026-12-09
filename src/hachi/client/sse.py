@@ -210,8 +210,8 @@ def stream_events(
             yield from _parse_sse_frames(_iter_chunks(response, stop_event), stop_event)
     except GatewayError:
         raise
-    except httpx.TransportError as exc:
-        raise GatewayError(f"SSE {url} transport error: {exc}") from exc
+    except httpx.RequestError as exc:
+        raise GatewayError(f"SSE {url} request failed: {exc}") from exc
 
 
 def _iter_chunks(

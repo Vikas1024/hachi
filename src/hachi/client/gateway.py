@@ -128,44 +128,50 @@ class GatewayClient:
                 )
         return self._client
 
-    # Any: _get, _post, and _put return raw JSON, which each public method turns into a model.
-    def _get(self, path: str, **params: str | int | None) -> Any:  # noqa: ANN401
-        """GET request returning parsed JSON body."""
+    # Any: these return raw JSON, which each public method turns into a model.
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, str | int] | None = None,
+        body: dict[str, Any] | None = None,
+    ) -> Any:  # noqa: ANN401
+        """Send a request and return its parsed JSON body, or None when the body is empty.
+
+        Raises:
+            GatewayError: When the request fails, the gateway answers with an error
+                status, or the body isn't JSON (BB-184).
+        """
         client = self._get_client()
-        # Strip None params to match the TS buildUrl behavior
-        clean_params = {k: v for k, v in params.items() if v is not None}
         try:
-            resp = client.get(path, params=clean_params)
+            resp = client.request(method, path, params=params, json=body)
             resp.raise_for_status()
         except httpx.HTTPStatusError as exc:
-            raise _http_status_error("GET", path, exc) from exc
-        except httpx.TransportError as exc:
-            raise GatewayError(f"GET {path} transport error: {exc}") from exc
-        return resp.json() if resp.content else None
+            raise _http_status_error(method, path, exc) from exc
+        except httpx.RequestError as exc:
+            raise GatewayError(f"{method} {path} request failed: {exc}") from exc
+        if not resp.content:
+            return None
+        try:
+            return resp.json()
+        except ValueError as exc:
+            message = f"{method} {path} returned a body that isn't JSON"
+            raise GatewayError(message, resp.status_code) from exc
+
+    def _get(self, path: str, **params: str | int | None) -> Any:  # noqa: ANN401
+        """GET request returning parsed JSON body."""
+        # Strip None params to match the TS buildUrl behavior
+        clean_params = {k: v for k, v in params.items() if v is not None}
+        return self._request("GET", path, params=clean_params)
 
     def _post(self, path: str, body: dict[str, Any] | None = None) -> Any:  # noqa: ANN401
         """POST request returning parsed JSON body."""
-        client = self._get_client()
-        try:
-            resp = client.post(path, json=body or {})
-            resp.raise_for_status()
-        except httpx.HTTPStatusError as exc:
-            raise _http_status_error("POST", path, exc) from exc
-        except httpx.TransportError as exc:
-            raise GatewayError(f"POST {path} transport error: {exc}") from exc
-        return resp.json() if resp.content else None
+        return self._request("POST", path, body=body or {})
 
     def _put(self, path: str, body: dict[str, Any]) -> Any:  # noqa: ANN401
         """PUT request returning parsed JSON body."""
-        client = self._get_client()
-        try:
-            resp = client.put(path, json=body)
-            resp.raise_for_status()
-        except httpx.HTTPStatusError as exc:
-            raise _http_status_error("PUT", path, exc) from exc
-        except httpx.TransportError as exc:
-            raise GatewayError(f"PUT {path} transport error: {exc}") from exc
-        return resp.json() if resp.content else None
+        return self._request("PUT", path, body=body)
 
     # ------------------------------------------------------------------
     # Skills
@@ -211,16 +217,7 @@ class GatewayClient:
         Returns:
             Raw API dict, e.g. ``{"ok": true}``.
         """
-        client = self._get_client()
-        path = f"/memory/facts/{fact_id}"
-        try:
-            resp = client.delete(path)
-            resp.raise_for_status()
-        except httpx.HTTPStatusError as exc:
-            raise _http_status_error("DELETE", path, exc) from exc
-        except httpx.TransportError as exc:
-            raise GatewayError(f"DELETE {path} transport error: {exc}") from exc
-        return resp.json() if resp.content else {}
+        return self._request("DELETE", f"/memory/facts/{fact_id}") or {}
 
     # ------------------------------------------------------------------
     # OG graph
@@ -349,15 +346,7 @@ class GatewayClient:
 
     def delete_schedule(self, schedule_id: str) -> dict[str, Any]:
         """DELETE /schedules/{schedule_id} → raw dict."""
-        client = self._get_client()
-        try:
-            resp = client.delete(f"/schedules/{schedule_id}")
-            resp.raise_for_status()
-        except httpx.HTTPStatusError as exc:
-            raise _http_status_error("DELETE", f"/schedules/{schedule_id}", exc) from exc
-        except httpx.TransportError as exc:
-            raise GatewayError(f"DELETE /schedules/{schedule_id} transport error: {exc}") from exc
-        return resp.json() if resp.content else {}
+        return self._request("DELETE", f"/schedules/{schedule_id}") or {}
 
     # ------------------------------------------------------------------
     # Config & models

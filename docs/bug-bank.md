@@ -494,7 +494,7 @@ If nothing locks the bug yet, write "none yet" and note that a regression test s
      On the shipped corpus this picks the keyword `"persona"`, whose top search hit is the bare node name `identity`, defined once in `brain.og` and once per `roles/*.og` file (6 nodes total).
      `resolve_node("identity")` refuses to pick one of 6 ambiguous matches and returns the sentinel string `"Error: Skill 'identity' not found in the loaded skills."`, 13 characters, estimated as 13 tokens.
      The benchmark then reported "97.6% savings" for measuring the length of an error message.
-  2. `_prefix_matched_qids()` in `src/hachi/og_engine/engine.py` let indexed tokens as short as 2 characters act as prefix sources (its own docstring claimed a "3-char rule" while the actual constant, `_MIN_TOKEN_LEN`, was 2).
+  2. `_prefix_matched_qids()` in `src/hachi/og_engine/engine/_search.py` let indexed tokens as short as 2 characters act as prefix sources (its own docstring claimed a "3-char rule" while the actual constant, `_MIN_TOKEN_LEN`, was 2).
      The keyword "market cap" tokenizes to `["market", "cap"]`; the 3-char token `"cap"` then prefix-matched any query token starting with those letters, e.g. `"capacitor"` → `core_finance`, an unrelated false positive on a negative probe.
   3. The frozen `benchmarks/og_bench/data/s_real_results_v1.json` (`nodes: 53`, `run_date: 2026-06-13`) was never regenerated as `default_skills` grew to 31 files / 60 total nodes (53 non-`brain.og` "skill" nodes).
      Nobody caught the drift because (a) the pytest threshold only asserts `savings >= 0.80`, not the specific headline number, and (b) a developer's own machine already had an older, 53-node copy bootstrapped into `~/.hachi/skills`, so `skill benchmark` (no `--dir`) silently passed there.
@@ -568,7 +568,7 @@ If nothing locks the bug yet, write "none yet" and note that a regression test s
 - Symptom: found in the production audit.
   Calling `SessionStore.delete_session(sid)` (and the bulk `delete_sessions_before(cutoff)` used by `hachi session clean`) removed the `sessions` row and `messages` rows, but left that session's `interaction_log` rows (full user_input/agent_output transcript, added by an earlier audit fix) and `idempotency_keys` rows (cached full turn responses, added by another earlier audit fix) behind in `sessions.db`.
   A "deleted" session's content was still fully recoverable via `get_interactions(session_id=...)` or a replayed idempotency key.
-  Separately, `JobQueue.cleanup_completed()` (defined 3x: abstract/`InMemoryJobQueue`/`SQLiteJobQueue` in `src/hachi/jobs/queue.py`) prunes only the `jobs` table and has zero callers anywhere in `src/`.
+  Separately, `JobQueue.cleanup_completed()` (defined 3x: abstract/`InMemoryJobQueue`/`SQLiteJobQueue`, now in `src/hachi/jobs/queue/`) prunes only the `jobs` table and has zero callers anywhere in `src/`.
   No periodic sweep wires it in, and no equivalent retention logic exists at all for `daily_spend` or `CheckpointManager`'s edit-undo snapshots (`src/hachi/core/storage/_checkpoints.py` has no age/expiry concept whatsoever).
 - Root cause: `delete_session`/`delete_sessions_before` were written when `messages` was the only child table of `sessions`; `interaction_log` and `idempotency_keys` were added later (by two earlier audit fixes) without updating the delete paths to cascade to them.
   There is no `FOREIGN KEY ... ON DELETE CASCADE` on either table (SQLite requires `PRAGMA foreign_keys=ON` and an explicit `ON DELETE CASCADE` clause, and neither table declares one), so nothing enforces this at the schema level; it's a manual multi-DELETE responsibility that silently drifted out of sync.
@@ -710,7 +710,7 @@ If nothing locks the bug yet, write "none yet" and note that a regression test s
   An empty/unset `allowed_hosts` list made the whole `if` false, so the check was skipped entirely instead of denying. (2) `deliver_result` is the shared delivery function the resident scheduler/orchestrator was documented to call (see its own module docstring), but it was never wired to `hachi.core.security.validate_outbound_url`.
   Only the separate, CLI-only `_deliver_schedule_result` had that guard, so any deployment relying on the resident scheduler (not the CLI) had no SSRF protection on webhook delivery at all.
 - Fix: in `src/hachi/integrations/rest_adapter.py` (`_validate_outbound_url`), an empty/unset `allowed_hosts` now unconditionally denies with a "HACHI_REST_ALLOWLIST is not configured (fails closed …)" message before any host-specific or net_guard check runs; the allowlist membership check only executes once an allowlist actually exists.
-  `src/hachi/jobs/scheduler.py` (`deliver_result`, webhook branch) now calls `hachi.core.security.validate_outbound_url(url)` before POSTing and returns early (with a `logger.warning`) if it's not `.ok`, mirroring the CLI path's existing guard so both delivery routes share the same SSRF posture.
+  `src/hachi/jobs/scheduler/_delivery.py` (`deliver_result`, webhook branch) now calls `hachi.core.security.validate_outbound_url(url)` before POSTing and returns early (with a `logger.warning`) if it's not `.ok`, mirroring the CLI path's existing guard so both delivery routes share the same SSRF posture.
 - Avoid: an allowlist gate must fail closed on empty/unset config.
   Never write `if allowlist and host not in allowlist: deny` as the only check; that pattern silently no-ops (allows everything) when the allowlist is empty.
   Always check "is the allowlist itself configured at all?" as a separate, unconditional first branch.
@@ -747,7 +747,7 @@ If nothing locks the bug yet, write "none yet" and note that a regression test s
   There was no shared atomic-write helper anywhere these JSON state files are written, unlike `hachi.jobs.scheduler.ScheduleStore.save` and `hachi.core.storage.CheckpointManager._save_index`, which already did this correctly (temp file in the same directory + `os.replace`, atomic on both POSIX and Windows).
   The corrupt-read handlers never flagged/quarantined the bad file before returning the default, so there was nothing to prevent the following write from clobbering it.
 - Fix: new shared helper module `src/hachi/core/storage/_atomic_io.py`, with `atomic_write_json(path, payload)` (temp file via `tempfile.mkstemp` in the same parent directory + `os.replace`, copying the exact pattern already used by `ScheduleStore.save`/`CheckpointManager._save_index`) and `quarantine_corrupt_file(path)` (renames an unparseable file to `<path>.corrupt-<unix-ts>` and logs a `WARNING`, returning the quarantine path).
-  Wired into every JSON-state write/read site found by grep: in `src/hachi/core/security/_secret_store.py`, `_MetadataStore._load`/`_save`, `EncryptedFileSecretStore._read_blob`, and `_encrypt_all`'s write (the exact code flagged by the audit); in `src/hachi/core/config/_onboarding.py`, `OnboardingService.resume_state`/`save_state`; and in `src/hachi/og_engine/engine.py`, `SkillEngine._load_usage`/`_save_usage` (the `skill_usage.json` writer).
+  Wired into every JSON-state write/read site found by grep: in `src/hachi/core/security/_secret_store.py`, `_MetadataStore._load`/`_save`, `EncryptedFileSecretStore._read_blob`, and `_encrypt_all`'s write (the exact code flagged by the audit); in `src/hachi/core/config/_onboarding.py`, `OnboardingService.resume_state`/`save_state`; and in `src/hachi/og_engine/engine/`, `SkillEngine._load_usage`/`_save_usage` (the `skill_usage.json` writer).
   Every corrupt-read branch now calls `quarantine_corrupt_file()` before returning the empty/default value, so the bad file is preserved on disk (inspectable, recoverable) and can never be silently overwritten by whatever write happens next.
 - Avoid: any JSON-backed state file must be written via `hachi.core.storage.atomic_write_json` (never a bare `Path.write_text` of a live path), and any read path that swallows a parse error must call `quarantine_corrupt_file()` on that path before returning a default/empty value, so a corrupt read can never cascade into a write that permanently destroys the pre-crash data.
   Copy this pattern (already correct in `ScheduleStore`/`CheckpointManager`) rather than hand-rolling a new one.
@@ -2228,6 +2228,63 @@ If nothing locks the bug yet, write "none yet" and note that a regression test s
 - Fix: the modal gets the chat view's own screen (`self.screen`), which is the cockpit, and an `isinstance` check shows the inline card when the view isn't on one.
 - Avoid: don't use `cast` plus `except Exception` as a type check; check the type, and pass the object a widget belongs to rather than whatever screen is on top.
 - Locked by: `tests/unit/tui/cockpit/test_chat_approval_modal.py::test_an_approval_that_arrives_under_another_overlay_can_still_be_decided`.
+
+### BB-187: Skill search ordered tied results differently in each process
+
+- Symptom: the same skills and the same query could list tied results in a different order from one run to the next.
+  Over the bundled skills, 55 of 470 queries changed order between two hash seeds, so the skills an agent saw first, and the `search_skills` results a benchmark recorded, depended on the process.
+- Root cause: `SkillEngine.search` in `src/hachi/og_engine/engine/_search.py` sorted by score, then by `::traverse` priority, and nothing else.
+  Results tied on both kept the order of the `scores` dict, which was built from a set of node ids, whose order follows string hashing and changes with `PYTHONHASHSEED`.
+- Fix: the sort key ends with the qualified node id, so tied results always come back in the same order.
+- Avoid: when a sort can tie, end its key with a stable unique field; never let set or dict-from-set order reach output.
+- Locked by: `tests/unit/og_engine/test_search_order.py`, which checks the tie order and runs the search under four hash seeds in separate processes.
+
+### BB-188: Connecting Google blocked every destructive Google action
+
+- Symptom: with the Google capability enabled and configured, as connecting Google in setup or settings leaves it, every destructive Google tool (sending mail, deleting events, tasks, and contacts, trashing and sharing files) refused with "No approver connected for this session; destructive action blocked."
+- Root cause: `boot_agent` mounts the Google tools twice.
+  The tool catalog's `register_google_tools` builds `GoogleIntegrationHub` with the session's action approver; then the native capability loop built a second hub with no approver, and `ToolRegistry.register` replaced the first hub's tools with the second's.
+  A Google client without an approver fails safe and denies every destructive action.
+- Fix: the native integrations are listed in `NATIVE_INTEGRATIONS` (`src/hachi/integrations/registry.py`), whose service factories take the session's approver, and the capability loop passes it.
+- Avoid: when two paths register the same tools, the later one wins; build every integration service with the session's approver, and check the tools that end up registered, not the ones the first path made.
+- Locked by: `tests/integration/test_native_integration_tools.py::test_google_tools_keep_the_session_approver_when_google_is_connected`.
+
+### BB-189: `hachi google-auth --json` wrote progress lines before its JSON
+
+- Symptom: when the saved Google token needed a refresh or a new sign-in, `hachi google-auth --json` printed lines such as `[oauth] Refreshing Google token silently...` to stdout ahead of the JSON result, so a script that parsed its output failed.
+  The same lines went to stdout under the gateway and the TUI whenever a Google tool refreshed its token.
+- Root cause: `OAuthManager.get_google_credentials` and `_run_google_browser_flow` in `src/hachi/integrations/oauth.py` reported progress with `print`, in engine code that has no terminal of its own.
+  The command's tests replaced `OAuthManager` with a mock, so no test ran the real manager under `--json`.
+- Fix: the OAuth manager logs its progress with the module logger, and `hachi google-auth` itself tells you, outside `--json`, that a browser window may open.
+- Avoid: engine code logs and never prints; a command's `--json` test should run the real code that runs under the command, not a mock of it.
+- Locked by: `tests/test_google_auth_cmd.py::TestGoogleAuthJsonStdout::test_json_stdout_is_only_the_result_when_the_token_refreshes`.
+
+### BB-190: HTTPS REST tools failed certificate checks after DNS pinning
+
+- Symptom: a `.og` `::api` tool with an `https://` endpoint failed with `Request Error: [SSL: CERTIFICATE_VERIFY_FAILED] ... IP address mismatch` whenever the outbound guard resolved the host, which it does unless `HACHI_REST_ALLOW_PRIVATE` is set.
+- Root cause: to close the DNS-rebinding window, `UniversalRestAdapter` in `src/hachi/integrations/rest_adapter.py` connects to the IP the guard resolved and sends a Host header naming the original host.
+  The httpcore library takes the TLS server name from the URL's host unless the request carries the `sni_hostname` extension, so TLS checked the certificate against the IP, and API certificates name hosts, not IPs.
+  The adapter's tests either allowed private hosts, which skips pinning, or replaced `httpx.Client`, so no test sent a pinned HTTPS request.
+- Fix: `_pin_to_resolved_ip` also returns `{"sni_hostname": <original host>}`, and the request passes it as an extension, so TLS verifies the certificate against the host while the connection still goes to the pinned IP.
+- Avoid: when you connect to an IP in place of a hostname, set the TLS server name to the hostname; a Host header covers HTTP only.
+- Locked by: `tests/unit/integrations/test_rest_pinning.py::test_a_pinned_https_request_names_the_host_for_tls`.
+
+### BB-191: A Google 403 with a non-string message crashed instead of explaining itself
+
+- Symptom: a Google API call that returned 403 with a body such as `{"error": {"message": null}}` raised `TypeError: argument of type 'NoneType' is not iterable` (or an `AttributeError` for a list) instead of the `PermissionError` that names the API to enable.
+- Root cause: `GoogleHTTPClient._raise_forbidden` in `src/hachi/integrations/google/client.py` took `error.message` as it came and ran substring checks and `.lower()` on it, which only work on a string.
+  Its broad `except Exception` covered reading the body but not those checks.
+- Fix: one `_error_detail` helper reads the body for both error paths and always returns a string, so the 403 checks see text, and its catch now names the errors that reading a body raises.
+- Avoid: turn a value from an API body into the type you need before you test or format it; a field the docs call a string can arrive as `null`.
+- Locked by: `tests/unit/integrations/test_google_client.py::test_a_403_whose_message_is_not_text_still_raises_permission_error`.
+
+### BB-192: A Drive upload followed a symlink into a sibling folder
+
+- Symptom: `google_upload_file` uploaded the target of a symlink in `docs/` that pointed into `docs2/`, although uploads refuse symlinks that lead out of their folder.
+- Root cause: the guard in `src/hachi/integrations/google/drive.py` checked `str(resolved).startswith(str(declared_parent))`, a string prefix test, so any sibling whose name starts with the folder's name passed as inside it.
+- Fix: the guard uses `Path.is_relative_to`, which compares whole path parts.
+- Avoid: never test path containment with string prefixes; use `Path.is_relative_to` or `relative_to` on resolved paths.
+- Locked by: `tests/unit/integrations/test_google_drive_upload.py::test_a_symlink_into_a_sibling_folder_with_the_same_prefix_is_refused` (needs an OS account that can create symlinks, so it runs on CI's Linux and macOS jobs).
 
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.

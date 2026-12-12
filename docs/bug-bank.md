@@ -2540,6 +2540,14 @@ If nothing locks the bug yet, write "none yet" and note that a regression test s
 - Avoid: never run a blocking gateway call on a UI event-loop thread, never use a metadata timeout for a full agent turn, and never discard the POST response when the stream may emit no text.
 - Locked by: `tests/test_cockpit_chat_live.py::TestChatViewOffline::test_submit_does_not_block_the_ui_while_sending`, `::test_send_response_renders_when_stream_emits_no_deltas`, `::test_start_session_failure_is_visible`, and `::test_live_send_failure_is_visible_to_the_user`.
 
+### BB-219: WebUI prompts failed silently on 401 and stayed stuck after session expiry
+
+- Symptom: submitting a prompt after opening the plain `hachi serve` URL left an empty assistant bubble and set the reconnect indicator instead of explaining the missing token; after a gateway restart, `unknown_session` left streaming on and `session_expired` discarded the retried reply.
+- Root cause: `startTaskLive` treated every `ensureSession` failure as a network problem, returned early on `unknown_session` without clearing `streaming`, and awaited the `session_expired` retry without rendering its response or aborting the dead SSE stream.
+- Fix: map prompt failures to actionable messages (401 auth, gateway down, provider unavailable), reset streaming and mark the assistant bubble on session errors, abort the stale SSE stream, and render the retry response.
+- Avoid: never fold an authentication failure into a reconnect spinner, and always end streaming and abort the old stream before recovering a session.
+- Locked by: `frontend/src/lib/data/domains/chat.test.ts` (`promptFailureMessage`) and `tests/test_cli_gateway_command.py::test_serve_opens_no_browser_without_the_open_flag`.
+
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.

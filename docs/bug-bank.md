@@ -2510,15 +2510,11 @@ If nothing locks the bug yet, write "none yet" and note that a regression test s
 
 ### BB-215: Failed gateway boots retained session lifecycle state
 
-- Symptom: repeated failed registrations and rehydrations left a chat lock and lifecycle token in the runtime for each session.
-  A gateway with repeated boot failures accumulated entries for sessions that never became live.
+- Symptom: repeated failed registrations and rehydrations accumulated chat locks and lifecycle tokens for sessions that never became live.
 - Root cause: both methods created per-session metadata before booting and did not remove it when boot raised.
 - Fix: failed boots remove only metadata created by that call, and only while the same token and lock remain current and no agent was installed.
 - Avoid: clean up boot state only when the failing operation still owns it and no live agent uses the session.
-- Locked by:
-  `tests/test_gateway_runtime_registration_races.py::test_failed_registration_removes_unpublished_session_state`,
-  `tests/test_gateway_runtime_registration_races.py::test_failed_rehydration_removes_unpublished_session_state`,
-  and `tests/test_gateway_runtime_lifecycle.py`.
+- Locked by: `tests/test_gateway_runtime_registration_races.py::test_failed_registration_removes_unpublished_session_state`, `tests/test_gateway_runtime_registration_races.py::test_failed_rehydration_removes_unpublished_session_state`, and `tests/test_gateway_runtime_lifecycle.py`.
 
 
 <!--

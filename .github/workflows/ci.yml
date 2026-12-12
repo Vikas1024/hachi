@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - codex/qa-dashboard-github-pages
   pull_request:
 
 jobs:
@@ -31,11 +32,11 @@ jobs:
 
       - name: Run tests with coverage
         env:
-          HACHI_QA_METRICS: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && '1' || '0' }}
+          HACHI_QA_METRICS: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/codex/qa-dashboard-github-pages') && '1' || '0' }}
         run: uv run pytest -q --cov --cov-report=term:skip-covered
 
       - name: Upload QA report
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/codex/qa-dashboard-github-pages')
         uses: actions/upload-artifact@v4
         with:
           name: qa-dashboard-report
@@ -383,7 +384,7 @@ jobs:
         run: docker compose build
 
   qa-dashboard:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/codex/qa-dashboard-github-pages')
     needs:
       - test
       - sqlite-vec

@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import threading
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
 from hachi.client.gateway import GatewayError
@@ -32,32 +33,39 @@ class TurnGateway(Protocol):
         """POST one prompt and return the gateway response."""
 
 
+@dataclass(frozen=True, slots=True)
+class TurnCallbacks:
+    """The UI-thread callbacks one chat turn reports through."""
+
+    dispatch: Dispatch
+    on_session: Callable[[str], None]
+    on_result: Callable[[dict[str, object]], None]
+    on_error: Callable[[GatewayError], None]
+
+
 def run_chat_turn(
     data: TurnGateway,
     session_id: str | None,
     text: str,
     *,
     timeout: float,
-    dispatch: Dispatch,
-    on_session: Callable[[str], None],
-    on_result: Callable[[dict[str, object]], None],
-    on_error: Callable[[GatewayError], None],
+    callbacks: TurnCallbacks,
 ) -> None:
     """Boot a session if needed, send *text*, and report back on the UI thread."""
     try:
         resolved_session = session_id or data.start_session()
         if resolved_session is None:
             raise GatewayError("Could not start a session with the gateway.")
-        dispatch(on_session, resolved_session)
+        callbacks.dispatch(callbacks.on_session, resolved_session)
         result = data.send(resolved_session, text, timeout=timeout)
-        dispatch(on_result, result)
+        callbacks.dispatch(callbacks.on_result, result)
     except GatewayError as exc:
-        dispatch(on_error, exc)
+        callbacks.dispatch(callbacks.on_error, exc)
     except Exception:
         # Boundary: this runs on the Textual worker thread, so one bad turn
         # must not take down the TUI.
         log.exception("chat send failed on an unexpected error")
-        dispatch(on_error, GatewayError("Unexpected chat error."))
+        callbacks.dispatch(callbacks.on_error, GatewayError("Unexpected chat error."))
 
 
 def send_thread_worker(host: ChatView, text: str) -> None:
@@ -70,10 +78,12 @@ def send_thread_worker(host: ChatView, text: str) -> None:
         host._session_id,
         text,
         timeout=TURN_TIMEOUT_SECONDS,
-        dispatch=host.app.call_from_thread,
-        on_session=host._begin_live_turn,
-        on_result=host._on_send_result,
-        on_error=host._show_send_error,
+        callbacks=TurnCallbacks(
+            dispatch=host.app.call_from_thread,
+            on_session=host._begin_live_turn,
+            on_result=host._on_send_result,
+            on_error=host._show_send_error,
+        ),
     )
 
 

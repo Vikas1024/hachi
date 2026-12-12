@@ -193,17 +193,15 @@ class _RuntimeBase:
         _req: ConnectRequest,
         resume_session_id: str | None = None,
     ) -> None:
-        """Boot and register an agent without racing active chats or closure.
+        """Boot and register an agent while preserving session turn ordering.
 
-        A replacement is published without waiting for an active turn.
-        The session keeps one chat lock, so queued turns use the current agent
-        after they acquire it.
+        Replacements keep the session lock, so queued turns use the current
+        agent after acquiring it.
 
         Args:
             session_id: The gateway session being registered.
-            _req: The gateway connect request. Retained for the runtime interface.
-            resume_session_id: Optional prior session whose transcript should
-                be replayed into the newly booted agent.
+            _req: The connect envelope retained for the runtime interface.
+            resume_session_id: Prior session to replay, if any.
         """
         with self._agents_lock:
             if resume_session_id is None:
@@ -288,20 +286,13 @@ class _RuntimeBase:
         )
 
     def rehydrate_session(self, session_id: str) -> AgentSession | None:
-        """Boot a fresh session that replays *session_id*'s transcript (cold-start resume).
+        """Restore a gateway session by replaying its stored transcript.
 
-        Called by :func:`~hachi.core.runtime.resume._do_resume` when the live-session
-        map has no entry for *session_id* (gateway restarted). Boots a fresh
-        :class:`AgentSession` with ``resume_session_id=session_id`` so the prior
-        SQLite transcript is replayed into the new agent's memory before the first
-        turn. This is the same path a normal session resume takes at connect time.
-
-        The new session is registered under the same session id so subsequent
-        resume calls and gateway requests find it in the registry.
+        Called after a gateway restart when the live-session map has no entry.
+        The fresh agent is registered under the same session id for later requests.
 
         Returns:
-            The freshly booted and registered :class:`AgentSession`, or ``None``
-            when boot fails or the session closes during boot.
+            The registered agent, or None if boot fails or closure wins the race.
         """
         with self._agents_lock:
             lifecycle_token = self._session_lifecycle_tokens.get(session_id)
@@ -356,14 +347,10 @@ class _RuntimeBase:
         return None
 
     def _reload_agents(self) -> None:
-        """Reboot cached agents so provider and credential changes apply live.
+        """Reboot cached agents so provider changes apply to live sessions.
 
-        Provider configuration and resolved API keys are baked into the LLM
-        client at agent boot. Replacements are installed under the registry
-        lock and keep the session's existing chat lock. Queued turns use the
-        replacement after acquiring that lock.
-        Failed boots leave the current agent in place. No-op when no sessions
-        are connected (for example, a standalone gateway without ``--runtime``).
+        Replacements keep each session's chat lock, so queued turns use the
+        current agent. Failed boots leave the current agent in place.
         """
         with self._agents_lock:
             sessions = list(self._agents.items())

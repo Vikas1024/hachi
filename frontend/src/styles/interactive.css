@@ -383,14 +383,15 @@ g:focus-visible > .og-focus-ring {
   background: var(--hachi-brand-hover);
 }
 
-.hachi-go-settings-link:hover {
-  opacity: 0.8;
-}
-
 /* Conversation screen */
 .hachi-session-delete-btn:hover {
   background: var(--hachi-danger-tint);
   color: var(--hachi-danger);
+}
+
+.hachi-attachment-remove-btn {
+  background: transparent;
+  color: var(--hachi-muted);
 }
 
 .hachi-attachment-remove-btn:hover {
@@ -408,6 +409,11 @@ g:focus-visible > .og-focus-ring {
 
 .hachi-slash-item:hover {
   background: var(--hachi-cream);
+}
+
+.hachi-composer-attach-btn {
+  background: transparent;
+  color: var(--hachi-muted);
 }
 
 .hachi-composer-attach-btn:hover:not(:disabled) {

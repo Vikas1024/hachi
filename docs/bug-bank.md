@@ -2626,6 +2626,38 @@ If nothing locks the bug yet, write "none yet" and note that a regression test s
 - Avoid: never set `background` or `color` inline on a button that relies on a CSS `:hover` class; put the resting values and state variants in CSS instead.
 - Locked by: `frontend/tests/conversation-hover.test.tsx`.
 
+### BB-229: Gateway app factory allowed unauthenticated protected routes by default
+
+- Symptom: serving an app from `create_gateway_app(control_plane)` exposed protected routes without a bearer token.
+- Root cause: omitting `bind_host` skipped startup guards, and a missing token disabled the auth dependency.
+- Fix: require an auth token by default, with explicit opt-ins for tests and OpenAPI schema export.
+- Avoid: fail closed when creating a gateway app without a token, regardless of whether `bind_host` is supplied.
+- Locked by: `tests/test_gateway_auth_default.py` and `tests/test_gateway_loopback_auth_gate.py`.
+
+### BB-230: Authoring's .og explainer banner sat flush on the lead text
+
+- Symptom: when `OgExplainer` was visible on the Authoring screen, its bottom border touched the first line of the lead copy below it.
+- Root cause: `OgExplainer` has no outer margin and relies on its parent to space it, while `.column` in `frontend/src/features/authoring/Authoring.module.css` was a plain block container with no `gap` and `.lead` only had `margin-bottom: 18px`.
+- Fix: turned `.column` into a flex column with `gap: 18px` (matching `OgExplorer.module.css`) and removed `margin-bottom: 18px` from `.lead` so spacing without the banner stays unchanged.
+- Avoid: when placing `OgExplainer` inside a column, give the column a flex `gap` rather than adding outer margin inside `OgExplainer` or relying only on sibling bottom margins.
+- Locked by: `frontend/tests/authoring-banner-gap.test.tsx`.
+
+### BB-231: Authoring source errors quoting a long target name ran off the code view on phones
+
+- Symptom: on a 390px phone viewport, an Authoring source-fetch error quoting a long unspaced target name overflowed `.view` horizontally instead of wrapping.
+- Root cause: `.error` in `frontend/src/features/authoring/components/CodeView.module.css` is a flex row whose error text `<span>` lacked `min-width: 0` and `overflow-wrap: anywhere`, so the flex item refused to shrink below the unspaced name (the BB-204 pattern).
+- Fix: added `.errorText` (`min-width: 0; overflow-wrap: anywhere;`) in `CodeView.module.css` and applied it to the error message `<span>` in `CodeView.tsx`.
+- Avoid: inside a flex row, any text node that can contain unspaced identifiers needs `min-width: 0` and `overflow-wrap: anywhere`.
+- Locked by: `frontend/tests/authoring-phone.test.tsx`.
+
+### BB-232: The onboarding provider stayed primary and model switching did not take effect
+
+- Symptom: after onboarding selected Gemini, the primary provider card could not change provider kind, the routing model picker showed no Gemini models, and changing the default or per-capability model did not change the model used on the next turn.
+- Root cause: `AddProviderDialog` hid the kind picker in edit mode and its kind list omitted `gemini`; `provider_admin.add_or_update_provider` kept the previous provider's model, key refs, and saved routing when the kind changed; `list_all_models` looked up bundled descriptors under kind `gemini` while the registry stores them under provider `google`; the routing panel left inherited capability rows on the old default; hot-reload snapshots rebuilt `ModelRegistry` without the configured `ProviderRegistry`; Gemini descriptors kept provider `google`; and primary provider changes left stale routing.
+- Fix: edit mode shows the kind picker (including Gemini) and clears the model when the kind changes; `add_or_update_provider` normalizes the model, drops previous-kind key refs, and resets or retargets saved routing; `list_all_models` maps `gemini` to `google`; the routing panel propagates default model changes to inherited rows; routing snapshots keep the configured provider registry; Gemini models are re-homed to kind `gemini`.
+- Avoid: any flow that changes provider kind or model must normalize the model, drop the previous kind's key refs, and update saved routing; routing snapshots must carry configured provider descriptors, and UI default model changes must move inherited capability rows.
+- Locked by: `tests/test_provider_admin.py::TestAddOrUpdateProvider`, `tests/test_provider_admin.py::TestListAllModels::test_gemini_provider_lists_bundled_models`, `tests/test_provider_registry.py::TestProviderRegistry::test_gemini_provider_rehomes_bundled_google_models`, `tests/test_routing_hot_reload.py::test_set_routing_snapshot_uses_configured_provider_registry`, `tests/test_gateway_config_mutations.py` (`test_update_provider_retargets_routing_on_model_change`, `test_update_provider_kind_change_clears_saved_routing`), `frontend/src/features/settings/components/AddProviderDialog.test.tsx`, and `frontend/src/features/settings/components/ProviderSettings.test.tsx`.
+
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.

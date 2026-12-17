@@ -2658,6 +2658,22 @@ If nothing locks the bug yet, write "none yet" and note that a regression test s
 - Avoid: any flow that changes provider kind or model must normalize the model, drop the previous kind's key refs, and update saved routing; routing snapshots must carry configured provider descriptors, and UI default model changes must move inherited capability rows.
 - Locked by: `tests/test_provider_admin.py::TestAddOrUpdateProvider`, `tests/test_provider_admin.py::TestListAllModels::test_gemini_provider_lists_bundled_models`, `tests/test_provider_registry.py::TestProviderRegistry::test_gemini_provider_rehomes_bundled_google_models`, `tests/test_routing_hot_reload.py::test_set_routing_snapshot_uses_configured_provider_registry`, `tests/test_gateway_config_mutations.py` (`test_update_provider_retargets_routing_on_model_change`, `test_update_provider_kind_change_clears_saved_routing`), `frontend/src/features/settings/components/AddProviderDialog.test.tsx`, and `frontend/src/features/settings/components/ProviderSettings.test.tsx`.
 
+### BB-233: Web search always showed the Playwright fallback even when Tavily was active
+
+- Symptom: the Integrations page kept showing "Using Playwright fallback because Tavily is not reachable" after a Tavily key was saved, even when the live session had registered `web_search`.
+- Root cause: `search_fallback_active()` and `GET /integrations` read `ProcessSharedServices.provider_registry`, but `boot_agent` and `AgentSession.reload_search_provider` built a registry without publishing it on the shared services singleton, so the status always fell back to `True`.
+- Fix: `ProcessSharedServices` carries `provider_registry`; boot and live search reload publish it; `GET /integrations` uses `search_fallback_active()`, which also evaluates saved config when no session has booted yet.
+- Avoid: every place that builds or rebuilds the ProviderRegistry must publish it to the shared singleton that status consumers read.
+- Locked by: `tests/test_search_fallback_status.py` (boot publication, live reload, and pre-boot saved config).
+
+### BB-234: Settings setup, nav, and spend-cap buttons never showed hover or active state
+
+- Symptom: hovering `SetupButton` on Settings -> General, `SettingsNav` buttons, or the spend-cap display buttons on Settings -> Spend left their background or border unchanged (and `SettingsNav`'s active item lost its brand-tint background).
+- Root cause: `.hachi-setup-btn:hover`, `.hachi-settings-navbtn:hover`, `.hachi-settings-navbtn[aria-current="page"]`, and `.hachi-spend-cap-display-btn:hover` set `background` or `border-color` in `frontend/src/styles/interactive.css`, while `GeneralSection.tsx`, `SettingsNav.tsx`, and `SpendSection.tsx` set those properties inline (the BB-201 pattern).
+- Fix: moved the resting `background` and `border` rules into `.hachi-setup-btn`, `.hachi-settings-navbtn`, and `.hachi-spend-cap-display-btn` in `frontend/src/styles/interactive.css` (plus `border-radius` in `SpendSection.module.css`), and removed the shadowing inline `style` props from `GeneralSection.tsx`, `SettingsNav.tsx`, and `SpendSection.tsx`.
+- Avoid: never set `background` or `border` inline on a button that relies on a CSS `:hover` or `[aria-current="page"]` rule; put the resting declarations in CSS instead.
+- Locked by: `frontend/tests/settings-hover.test.tsx`.
+
 <!--
 When you fix a bug: add BB-N here with a one-line Avoid rule, link the locking test, and (if the constraint is subtle) drop a comment next to the code itself.
 The agent pays far more attention to a comment beside the function than to a doc three directories away.
